@@ -119,6 +119,19 @@ and multipart framing adds a small fixed overhead. Member-count and path-length
 limits keep this allowance bounded.
 """
 
+REANA_WORKFLOW_CREATE_JSON_MAX_REQUEST_BYTES = int(
+    os.getenv("REANA_WORKFLOW_CREATE_JSON_MAX_REQUEST_BYTES", str(10 * 1024 * 1024))
+)
+"""Maximum JSON request bytes accepted when creating a workflow.
+
+Workflow creation only accepts JSON from GitLab webhooks and from legacy clients
+that are told to upload a specification bundle instead. A GitLab push event
+lists at most its 20 newest commits, but each commit can list many added,
+modified or removed paths, so the default leaves room for large pushes. The
+limit is deliberately separate from (and much smaller than)
+``REANA_SPEC_BUNDLE_MAX_REQUEST_BYTES``.
+"""
+
 REANA_SPEC_VALIDATION_TIMEOUT = int(os.getenv("REANA_SPEC_VALIDATION_TIMEOUT", "60"))
 """Wall-clock budget (seconds) used to size the server's read timeout for a
 sandboxed spec validation call.
