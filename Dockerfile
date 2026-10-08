@@ -13,6 +13,9 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Allow pip to install packages in the system site-packages dir
 ENV PIP_BREAK_SYSTEM_PACKAGES=true
 
+# Use UTF-8 for file names and text, which uWSGI would treat as ASCII.
+ENV LANG=C.UTF-8
+
 # Prepare list of Python dependencies
 COPY requirements.txt /code/
 
