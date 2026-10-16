@@ -13,7 +13,9 @@ from copy import deepcopy
 import functools
 import logging
 import os
+import platform
 import shutil
+import subprocess
 import traceback
 import tempfile
 import uuid
@@ -79,6 +81,7 @@ from reana_db.utils import (
 )
 from reana_server.api_client import current_rwc_api_client
 from reana_server.config import (
+    PRUNE_DISK_USAGE_TIMEOUT,
     REANA_HOSTNAME,
     REANA_SPEC_BUNDLE_MAX_BYTES,
     REANA_SPEC_BUNDLE_MAX_REQUEST_BYTES,
@@ -2209,11 +2212,16 @@ def _workspace_retention_rule_states(workspace_path):
     return {rule.id_: rule.status for rule in rules}
 
 
-def _recalculate_shared_workspace_quota(workflow, user):
-    """Synchronise quota rows for all runs that share one mutable workspace."""
-    workspace_size = get_disk_usage_or_zero(
-        workflow.workspace_path, override_policy_checks=True
-    )
+def _recalculate_shared_workspace_quota(workflow, user, workspace_size=None):
+    """Synchronise quota rows for all runs that share one mutable workspace.
+
+    :param workspace_size: Disk usage of the workspace in bytes, if it was
+        already measured. If ``None``, the workspace is measured here.
+    """
+    if workspace_size is None:
+        workspace_size = get_disk_usage_or_zero(
+            workflow.workspace_path, override_policy_checks=True
+        )
     disk_resource = get_default_quota_resource(ResourceType.disk.name)
     siblings = (
         Session.query(Workflow).filter_by(workspace_path=workflow.workspace_path).all()
@@ -5191,6 +5199,60 @@ def get_workflow_retention_rules(workflow_id_or_name, user):
         return jsonify({"message": str(e)}), 500
 
 
+def _measure_workspace_disk_usage(workspace_path):
+    """Return the disk usage of a workspace in bytes, or ``None`` if unknown.
+
+    The measurement is limited to ``PRUNE_DISK_USAGE_TIMEOUT`` seconds, and
+    its result is used only if ``du`` succeeds, as a failed run can report a
+    partial total. A missing or inaccessible workspace is therefore not
+    reported as empty.
+    """
+    # Measure in bytes with GNU ``du``, as the regular quota updates do. On
+    # macOS, used in local tests, use units of 1 KiB with ``-k`` instead.
+    if platform.system() == "Darwin":
+        options, unit = ["-k"], 1024
+    else:
+        options, unit = ["--block-size=1"], 1
+    try:
+        result = subprocess.run(
+            ["du", "-s", *options, "--", workspace_path],
+            capture_output=True,
+            timeout=PRUNE_DISK_USAGE_TIMEOUT,
+            check=True,
+        )
+        return int(result.stdout.split(maxsplit=1)[0]) * unit
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as error:
+        logging.warning(
+            "Could not measure the disk usage of %s: %s", workspace_path, error
+        )
+        return None
+
+
+def _update_disk_quota_after_prune(workflow, workflow_id):
+    """Update the recorded disk usage after a prune, if possible.
+
+    Pruning frees the space at once, whatever the quota update policy, as does
+    deleting a workflow. If the update fails, the recorded usage stays as it is
+    until the next quota update.
+
+    :param workflow_id: ID of the workflow, read before the update, as a failed
+        database operation makes the workflow's attributes unreadable.
+    :returns: Whether the recorded usage was updated.
+    """
+    workspace_size = _measure_workspace_disk_usage(workflow.workspace_path)
+    if workspace_size is None:
+        return False
+    try:
+        _recalculate_shared_workspace_quota(workflow, workflow.owner, workspace_size)
+    except Exception:
+        Session.rollback()
+        logging.exception(
+            "Could not update the disk usage after pruning workflow %s.", workflow_id
+        )
+        return False
+    return True
+
+
 @blueprint.route("/workflows/<workflow_id_or_name>/prune", methods=["POST"])
 @use_kwargs(
     {
@@ -5333,13 +5395,28 @@ def prune_workspace(
                 which_to_keep = InOrOut.NONE
 
         workflow = _get_workflow_with_uuid_or_name(workflow_id_or_name, str(user.id_))
+        # Keep what the response needs, in case a failed quota update leaves
+        # the session unusable.
+        workflow_id, workflow_name = workflow.id_, workflow.name
         deleter = Deleter(workflow)
-        for file_or_dir in workspace.iterdir(deleter.workspace, ""):
-            deleter.delete_files(which_to_keep, file_or_dir)
+        try:
+            for file_or_dir in workspace.iterdir(deleter.workspace, ""):
+                deleter.delete_files(which_to_keep, file_or_dir)
+        except Exception:
+            # Some files may already be gone, so update the quota anyway, but
+            # report the original error.
+            _update_disk_quota_after_prune(workflow, workflow_id)
+            raise
+        message = "The workspace has been correctly pruned."
+        if not _update_disk_quota_after_prune(workflow, workflow_id):
+            message += (
+                " The recorded disk usage could not be updated yet. It will be"
+                " updated by the next quota update."
+            )
         response = {
-            "message": "The workspace has been correctly pruned.",
-            "workflow_id": workflow.id_,
-            "workflow_name": workflow.name,
+            "message": message,
+            "workflow_id": workflow_id,
+            "workflow_name": workflow_name,
         }
         return jsonify(response), 200
     except HTTPError as e:

@@ -20,6 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from io import BytesIO
+import subprocess
+from subprocess import CalledProcessError, TimeoutExpired
 from threading import Barrier
 from uuid import uuid4
 
@@ -3475,6 +3477,233 @@ def test_prune_workspace_include_inputs_outputs(
         )
     assert res.status_code == 200
     assert set(os.listdir(workflow.workspace_path)) == expected_files
+
+
+@pytest.fixture
+def pruned_workflow(session, user0, sample_serial_workflow_in_db):
+    """Return a workflow, a restarted run sharing its workspace, and their usage.
+
+    The quota rows of both runs and of their owner record the usage of the
+    workspace before pruning it. Pruning removes ``data.bin``.
+    """
+    from reana_db.models import ResourceType, UserResource
+    from reana_db.utils import get_default_quota_resource
+    from reana_server.rest.workflows import _measure_workspace_disk_usage
+
+    workflow = sample_serial_workflow_in_db
+    workflow.reana_specification = {
+        **workflow.reana_specification,
+        "inputs": {"files": ["input.txt"]},
+        "outputs": {"files": ["output.txt"]},
+    }
+    restarted_run = Workflow(
+        id_=uuid4(),
+        name=workflow.name,
+        owner_id=user0.id_,
+        reana_specification=workflow.reana_specification,
+        type_=workflow.type_,
+        workspace_path=workflow.workspace_path,
+    )
+    session.add_all([workflow, restarted_run])
+    shutil.rmtree(workflow.workspace_path, ignore_errors=True)
+    os.makedirs(workflow.workspace_path)
+    for name, size in (("input.txt", 10), ("output.txt", 10), ("data.bin", 256000)):
+        with open(os.path.join(workflow.workspace_path, name), "wb") as f:
+            f.write(b"x" * size)
+    usage_before = _measure_workspace_disk_usage(workflow.workspace_path)
+
+    disk = get_default_quota_resource(ResourceType.disk.name)
+    for run in (workflow, restarted_run):
+        session.add(
+            WorkflowResource(
+                workflow_id=run.id_, resource_id=disk.id_, quota_used=usage_before
+            )
+        )
+    user_resource = (
+        session.query(UserResource)
+        .filter_by(user_id=user0.id_, resource_id=disk.id_)
+        .one_or_none()
+    )
+    if user_resource is None:
+        user_resource = UserResource(user_id=user0.id_, resource_id=disk.id_)
+        session.add(user_resource)
+    user_resource.quota_used = usage_before
+    session.commit()
+    return workflow, restarted_run, usage_before
+
+
+def _disk_usage_of(session, user, *runs):
+    """Return the recorded disk usage of the given runs and of their owner."""
+    from reana_db.models import ResourceType, UserResource
+    from reana_db.utils import get_default_quota_resource
+
+    session.expire_all()
+    disk = get_default_quota_resource(ResourceType.disk.name)
+    usage = [
+        session.query(WorkflowResource)
+        .filter_by(workflow_id=run.id_, resource_id=disk.id_)
+        .one()
+        .quota_used
+        for run in runs
+    ]
+    usage.append(
+        session.query(UserResource)
+        .filter_by(user_id=user.id_, resource_id=disk.id_)
+        .one()
+        .quota_used
+    )
+    return usage
+
+
+def _prune(app, workflow, auth_headers, user):
+    with app.test_client() as client:
+        return client.post(
+            url_for("workflows.prune_workspace", workflow_id_or_name=workflow.id_),
+            headers=auth_headers(user),
+        )
+
+
+def test_prune_workspace_updates_disk_quota(
+    app, session, user0, pruned_workflow, auth_headers
+):
+    """Prune updates the disk usage with the default quota update policy."""
+    from reana_server.rest.workflows import _measure_workspace_disk_usage
+
+    workflow, restarted_run, usage_before = pruned_workflow
+    res = _prune(app, workflow, auth_headers, user0)
+
+    assert res.status_code == 200
+    assert res.json["message"] == "The workspace has been correctly pruned."
+    assert sorted(os.listdir(workflow.workspace_path)) == ["input.txt", "output.txt"]
+    usage_after = _measure_workspace_disk_usage(workflow.workspace_path)
+    assert usage_after < usage_before
+    # Both runs record the new usage, and the owner counts the workspace once.
+    assert _disk_usage_of(session, user0, workflow, restarted_run) == [usage_after] * 3
+
+
+def test_prune_workspace_measures_once_with_time_limit(
+    app, session, user0, pruned_workflow, auth_headers
+):
+    """Prune measures the workspace only once, and with a time limit."""
+    from reana_server.config import PRUNE_DISK_USAGE_TIMEOUT
+
+    workflow, restarted_run, usage_before = pruned_workflow
+    with patch(
+        "reana_server.rest.workflows.subprocess.run", wraps=subprocess.run
+    ) as run:
+        res = _prune(app, workflow, auth_headers, user0)
+
+    assert res.status_code == 200
+    run.assert_called_once()
+    assert run.call_args.args[0][0] == "du"
+    assert run.call_args.kwargs["timeout"] == PRUNE_DISK_USAGE_TIMEOUT
+    assert run.call_args.kwargs["check"] is True
+
+
+def test_measure_workspace_disk_usage_of_missing_workspace(tmp_path):
+    """A workspace that cannot be measured is not reported as empty."""
+    from reana_server.rest.workflows import _measure_workspace_disk_usage
+
+    assert _measure_workspace_disk_usage(str(tmp_path / "missing")) is None
+    (tmp_path / "data.bin").write_bytes(b"x" * 8192)
+    assert _measure_workspace_disk_usage(str(tmp_path)) >= 8192
+
+
+def _failing_quota_update(failure):
+    """Return a patch that makes the quota update after a prune fail."""
+    if failure == "measurement-timeout":
+        return patch(
+            "reana_server.rest.workflows.subprocess.run",
+            side_effect=TimeoutExpired("du", 10),
+        )
+    if failure == "measurement-error":
+        # For example, a workspace that the server cannot read.
+        return patch(
+            "reana_server.rest.workflows.subprocess.run",
+            side_effect=CalledProcessError(1, "du"),
+        )
+    # A resource that does not exist makes the database refuse the new quota
+    # row of the restarted run, which leaves the session in a failed state.
+    return patch(
+        "reana_server.rest.workflows.get_default_quota_resource",
+        return_value=Mock(id_=uuid4()),
+    )
+
+
+QUOTA_UPDATE_FAILURES = ["measurement-timeout", "measurement-error", "database-error"]
+
+
+@pytest.mark.parametrize("failure", QUOTA_UPDATE_FAILURES)
+def test_prune_workspace_reports_failed_quota_update(
+    app, session, user0, pruned_workflow, auth_headers, failure
+):
+    """A prune that deleted its files succeeds, even if the quota update fails."""
+    from reana_db.models import ResourceType
+    from reana_db.utils import get_default_quota_resource
+
+    workflow, restarted_run, usage_before = pruned_workflow
+    workflow_id = str(workflow.id_)
+    disk = get_default_quota_resource(ResourceType.disk.name)
+    session.query(WorkflowResource).filter_by(
+        workflow_id=restarted_run.id_, resource_id=disk.id_
+    ).delete()
+    session.commit()
+    with _failing_quota_update(failure):
+        res = _prune(app, workflow, auth_headers, user0)
+
+    assert res.status_code == 200
+    assert "could not be updated yet" in res.json["message"]
+    assert res.json["workflow_id"] == workflow_id
+    assert "data.bin" not in os.listdir(workflow.workspace_path)
+    assert _disk_usage_of(session, user0, workflow) == [usage_before] * 2
+
+
+@pytest.mark.parametrize("failure", [None] + QUOTA_UPDATE_FAILURES)
+def test_prune_workspace_partial_failure_updates_quota(
+    app, session, user0, pruned_workflow, auth_headers, failure
+):
+    """A prune failing halfway updates the quota if possible, and reports its error."""
+    from contextlib import nullcontext
+
+    from reana_server.deleter import Deleter
+    from reana_server.rest.workflows import _measure_workspace_disk_usage
+
+    workflow, restarted_run, usage_before = pruned_workflow
+    if failure == "database-error":
+        from reana_db.models import ResourceType
+        from reana_db.utils import get_default_quota_resource
+
+        disk = get_default_quota_resource(ResourceType.disk.name)
+        session.query(WorkflowResource).filter_by(
+            workflow_id=restarted_run.id_, resource_id=disk.id_
+        ).delete()
+        session.commit()
+    delete_files = Deleter.delete_files
+    calls = []
+
+    def delete_data_then_fail(self, which_to_keep, file_or_dir):
+        calls.append(file_or_dir)
+        if len(calls) > 1:
+            raise OSError("Permission denied")
+        os.remove(os.path.join(workflow.workspace_path, "data.bin"))
+        return delete_files(self, which_to_keep, file_or_dir)
+
+    with patch.object(Deleter, "delete_files", delete_data_then_fail), (
+        _failing_quota_update(failure) if failure else nullcontext()
+    ):
+        res = _prune(app, workflow, auth_headers, user0)
+
+    assert res.status_code == 500
+    assert res.json["message"] == "Permission denied"
+    assert "data.bin" not in os.listdir(workflow.workspace_path)
+    if failure:
+        assert _disk_usage_of(session, user0, workflow) == [usage_before] * 2
+    else:
+        usage_after = _measure_workspace_disk_usage(workflow.workspace_path)
+        assert usage_after < usage_before
+        assert (
+            _disk_usage_of(session, user0, workflow, restarted_run) == [usage_after] * 3
+        )
 
 
 def test_gitlab_projects(app: Flask, user0, auth_headers):

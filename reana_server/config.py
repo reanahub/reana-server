@@ -420,6 +420,22 @@ def _get_int_env_variable(env_variable: str, default: int) -> int:
         return default
 
 
+PRUNE_DISK_USAGE_TIMEOUT = _get_int_env_variable("REANA_PRUNE_DISK_USAGE_TIMEOUT", 10)
+"""Time limit (seconds) for measuring a workspace after pruning it.
+
+Pruning updates the recorded disk usage at once, so that users can reuse the
+freed space. If measuring the remaining files takes longer, the recorded usage
+stays as it is until the next quota update. Configurable via
+``REANA_PRUNE_DISK_USAGE_TIMEOUT``."""
+
+if PRUNE_DISK_USAGE_TIMEOUT < 1:
+    logging.warning(
+        "Invalid REANA_PRUNE_DISK_USAGE_TIMEOUT=%r; falling back to 10.",
+        PRUNE_DISK_USAGE_TIMEOUT,
+    )
+    PRUNE_DISK_USAGE_TIMEOUT = 10
+
+
 RATELIMIT_GUEST_USER = _get_rate_limit("REANA_RATELIMIT_GUEST_USER", "20 per second")
 RATELIMIT_AUTHENTICATED_USER = _get_rate_limit(
     "REANA_RATELIMIT_AUTHENTICATED_USER", "20 per second"
