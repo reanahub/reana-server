@@ -69,6 +69,7 @@ from reana_server.utils import (
     _set_quota_period,
     _validate_email,
     create_user_workspace,
+    naive_utcnow,
     _set_quota_limit,
 )
 
@@ -544,13 +545,17 @@ def status_report(types, email):
         types = STATUS_OBJECT_TYPES.keys() if "all" in types else types
         status_report_output = ""
         hostname = REANA_HOSTNAME or "REANA service"
+        # Use the report's UTC date to calculate the start of each period.
+        generated_at = naive_utcnow()
         for type_ in types:
-            statuses_obj = STATUS_OBJECT_TYPES[type_]()
+            statuses_obj = STATUS_OBJECT_TYPES[type_](until=generated_at)
             statuses = statuses_obj.get_status()
             status_report_output += _format_statuses(type_, statuses) + "\n"
 
         status_report_body = (
-            f"Status report for {hostname}\n---\n{status_report_output}"
+            f"Status report for {hostname}\n"
+            f"Generated at {generated_at:%Y-%m-%d %H:%M:%S} UTC\n"
+            f"---\n{status_report_output}"
         )
 
         if email:

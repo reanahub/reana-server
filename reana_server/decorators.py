@@ -27,6 +27,7 @@ from reana_server.auth import (
     MissingRoleError,
     ProvisioningError,
     get_or_provision_user,
+    record_user_activity,
     require_role,
     validate_access_token,
 )
@@ -286,10 +287,12 @@ def _authenticate(include_gitlab_login):  # noqa: C901
         return user, refreshed
 
     if include_gitlab_login and "X-Gitlab-Token" in request.headers:
-        return (
-            _get_user_from_gitlab_secret(request.headers["X-Gitlab-Token"]),
-            None,
-        )
+        # Webhook deliveries are delegated use of the account, just like
+        # scripts calling the API with a stored token, so they count as
+        # activity too.
+        user = _get_user_from_gitlab_secret(request.headers["X-Gitlab-Token"])
+        record_user_activity(user)
+        return user, None
 
     return None, None
 

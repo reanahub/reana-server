@@ -11,7 +11,8 @@
 import enum
 import logging
 import subprocess
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from typing import NamedTuple
 
 from kubernetes.client.rest import ApiException
 from marshmallow import Schema, fields
@@ -42,7 +43,7 @@ from reana_db.models import (
     UserResource,
     Workflow,
 )
-from sqlalchemy import desc, func
+from sqlalchemy import Date, cast, desc, func
 
 from reana_server.config import (
     DASK_ENABLED,
@@ -56,29 +57,53 @@ ACTIVITY_PERIODS = (
     ("last_7_days", timedelta(days=7)),
     ("last_30_days", timedelta(days=30)),
 )
-"""Rolling time windows for the user and workflow activity statistics."""
+"""Periods for the user and workflow statistics, counted in whole UTC days.
+
+Each period starts at 00:00 UTC on the day that lies the given number of
+days before the current UTC date, and includes the current day so far.
+"""
 
 
-def _count_total_and_created(model):
-    """Count all rows of ``model`` and those created in each activity period.
+class PeriodCount(NamedTuple):
+    """Number of rows counted from the start of a UTC day until now."""
 
-    A single query keeps the total and the period counts consistent and
-    reads the table only once.
+    count: int
+    since: date
+
+    def __str__(self):
+        """Show the count together with the first day of its period."""
+        return f"{self.count} (since {self.since.isoformat()})"
+
+
+def _count_recent(today, model, *columns):
+    """Count all rows of ``model`` and, per date column, the recent ones.
+
+    A row is recent in a period when the UTC date stored in the column is
+    the first day of the period or later. A single query keeps the total and
+    the period counts consistent and reads the table only once.
+
+    :param today: UTC date from which the periods are counted back.
+    :returns: ``(total, counts)``, where ``counts`` holds one dictionary per
+        column, mapping each period label to a :class:`PeriodCount`.
     """
-    now = naive_utcnow()
-    total, *created = (
+    starts = [(label, today - period) for label, period in ACTIVITY_PERIODS]
+    total, *recent = (
         Session.query(
             func.count(),
             *(
-                func.count().filter(model.created >= now - period)
-                for _, period in ACTIVITY_PERIODS
+                func.count().filter(cast(column, Date) >= since)
+                for column in columns
+                for _, since in starts
             ),
         )
         .select_from(model)
         .one()
     )
-    labels = (label for label, _ in ACTIVITY_PERIODS)
-    return total, dict(zip(labels, created))
+    counts = iter(recent)
+    return total, [
+        {label: PeriodCount(next(counts), since) for label, since in starts}
+        for _ in columns
+    ]
 
 
 class REANAStatus:
@@ -86,8 +111,8 @@ class REANAStatus:
 
     def __init__(self, from_=None, until=None, user=None):
         """Initialise REANAStatus class."""
-        self.from_ = from_ or (datetime.now() - timedelta(days=1))
-        self.until = until or datetime.now()
+        self.from_ = from_ or (naive_utcnow() - timedelta(days=1))
+        self.until = until or naive_utcnow()
         self.user = user
         self.namespaces = {
             REANA_INFRASTRUCTURE_KUBERNETES_NAMESPACE,
@@ -210,8 +235,8 @@ class UsersStatus(REANAStatus):
 
         :param from_: From which moment in time to collect information. Not
             implemented yet.
-        :param until: Until which moment in time to collect information. Not
-            implemented yet.
+        :param until: Naive UTC reference time whose date the periods' first
+            days are counted back from. Defaults to now.
         :param user: A REANA-DB user model.
         :type from_: datetime
         :type until: datetime
@@ -221,8 +246,12 @@ class UsersStatus(REANAStatus):
 
     def get_status(self):
         """Get status summary for REANA users."""
-        total, created = _count_total_and_created(User)
+        total, (active, created) = _count_recent(
+            self.until.date(), User, User.last_active_on, User.created
+        )
         status = {"total_users": total}
+        for label, count in active.items():
+            status[f"active_users_{label}"] = count
         for label, count in created.items():
             status[f"new_users_{label}"] = count
         return status
@@ -236,8 +265,8 @@ class WorkflowsStatus(REANAStatus):
 
         :param from_: From which moment in time to collect information. Not
             implemented yet.
-        :param until: Until which moment in time to collect information. Not
-            implemented yet.
+        :param until: Naive UTC reference time whose date the periods' first
+            days are counted back from. Defaults to now.
         :param user: A REANA-DB user model.
         :type from_: datetime
         :type until: datetime
@@ -278,10 +307,10 @@ class WorkflowsStatus(REANAStatus):
 
     def get_status(self):
         """Get status summary for REANA workflows."""
-        total, created = _count_total_and_created(Workflow)
+        total, (created,) = _count_recent(self.until.date(), Workflow, Workflow.created)
         status = {"total_workflows": total}
         for label, count in created.items():
-            status[f"new_workflows_{label}"] = count
+            status[f"created_workflows_{label}"] = count
         return status
 
 

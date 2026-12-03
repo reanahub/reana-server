@@ -32,6 +32,7 @@ from reana_server.auth.sessions import (
     SESSION_COOKIE,
 )
 from reana_server.decorators import signin_required
+from reana_server.utils import naive_utcnow
 
 TEST_ISSUER = "https://auth.example.org/realms/reana"
 
@@ -368,6 +369,21 @@ class TestGitlabWebhookAuthentication:
             response, code = signin_required(include_gitlab_login=True)(endpoint)()
         assert code == 200
         assert endpoint.call_args.kwargs["user"].id_ == user0.id_
+
+    def test_valid_webhook_secret_records_activity(self, app, session, user0):
+        """Webhook deliveries count as activity of the user who set them up."""
+        user0.gitlab_webhook_secret = "webhook-secret-value"
+        user0.gitlab_webhook_secret_expires_at = naive_utcnow() + timedelta(hours=1)
+        session.commit()
+        assert user0.last_active_on is None
+
+        with app.test_request_context(
+            headers={"X-Gitlab-Token": "webhook-secret-value"}
+        ):
+            signin_required(include_gitlab_login=True)(_ok_endpoint())()
+        session.refresh(user0)
+
+        assert user0.last_active_on == naive_utcnow().date()
 
     def test_invalid_webhook_secret_401(self, app, session, user0):
         user0.gitlab_webhook_secret = "webhook-secret-value"

@@ -10,6 +10,7 @@
 
 import threading
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -17,7 +18,8 @@ import pytest
 from authlib.jose import JsonWebKey
 from authlib.jose import jwt as jose_jwt
 from reana_db.database import Session
-from sqlalchemy.exc import IntegrityError
+from reana_db.models import User
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 import reana_server.auth.tokens as tokens_module
 from reana_server.auth.sessions import decode_expired_token
@@ -31,6 +33,7 @@ from reana_server.auth.errors import (
     ProvisioningError,
 )
 from reana_server.auth.provision import get_or_provision_user
+from reana_server.utils import naive_utcnow
 from reana_server.auth.tokens import require_role, validate_access_token
 
 ISSUER = "https://auth.example.org/realms/reana"
@@ -740,6 +743,76 @@ class TestJITProvisioning:
         assert len(user.full_name) == 255
         assert len(user.username) == 255
 
+    def _provision(self, session, claims, userinfo, last_active_on=None):
+        """Provision the test user and set its last active date."""
+        with patch(
+            "reana_server.auth.provision.fetch_userinfo",
+            return_value=userinfo,
+        ):
+            user, _is_new = get_or_provision_user(claims, "token")
+        session.query(User).filter_by(id_=user.id_).update(
+            {User.last_active_on: last_active_on}, synchronize_session=False
+        )
+        session.commit()
+        return user
+
+    def test_records_activity_without_touching_updated(
+        self, app, session, claims, userinfo
+    ):
+        """The day's first request records the date, not a profile change."""
+        today = naive_utcnow().date()
+        user = self._provision(
+            session, claims, userinfo, last_active_on=today - timedelta(days=1)
+        )
+        updated = user.updated
+
+        get_or_provision_user(claims, "token")
+        session.refresh(user)
+
+        assert user.last_active_on == today
+        assert user.updated == updated
+
+    def test_records_activity_at_most_once_a_day(self, app, session, claims, userinfo):
+        """Later requests on the same day do not write to the database."""
+        user = self._provision(
+            session, claims, userinfo, last_active_on=naive_utcnow().date()
+        )
+
+        with patch.object(Session, "execute") as execute:
+            again, _is_new = get_or_provision_user(claims, "token")
+
+        assert again.id_ == user.id_
+        execute.assert_not_called()
+
+    def test_first_login_records_activity_when_saving_the_user(
+        self, app, session, claims, userinfo
+    ):
+        """A new account gets its active date in the provisioning commit."""
+        with patch(
+            "reana_server.auth.provision.fetch_userinfo",
+            return_value=userinfo,
+        ), patch("reana_server.auth.provision.record_user_activity") as refresh:
+            user, is_new = get_or_provision_user(claims, "token")
+
+        assert is_new is True
+        assert user.last_active_on == naive_utcnow().date()
+        refresh.assert_not_called()
+
+    def test_activity_recording_failure_keeps_user_authenticated(
+        self, app, session, claims, userinfo, caplog
+    ):
+        """A database error while recording activity is logged, not raised."""
+        user = self._provision(session, claims, userinfo)
+
+        with patch.object(
+            Session, "execute", side_effect=SQLAlchemyError("read-only database")
+        ):
+            again, is_new = get_or_provision_user(claims, "token")
+
+        assert again.id_ == user.id_
+        assert is_new is False
+        assert "Could not record activity" in caplog.text
+
     def test_refuses_non_string_email(self, app, session, claims, userinfo):
         """A non-string email is rejected cleanly, not left to crash.
 
@@ -827,6 +900,27 @@ class TestJITProvisioning:
             user, _is_new = get_or_provision_user(claims, "token")
         assert user.id_ == default_user.id_
         assert user.idp_subject == "subject-jit"
+        assert user.last_active_on is not None
+
+    def test_linking_keeps_a_later_active_date(
+        self, app, session, monkeypatch, default_user, claims, userinfo
+    ):
+        """Linking never moves an account's active date backwards."""
+        monkeypatch.setitem(app.config["REANA_AUTH"], "email_linking_enabled", True)
+        userinfo["email"] = default_user.email
+        # As if an overlapping login after midnight had already stored its date.
+        later = naive_utcnow().date() + timedelta(days=1)
+        default_user.last_active_on = later
+        session.commit()
+        with patch(
+            "reana_server.auth.provision.fetch_userinfo",
+            return_value=userinfo,
+        ):
+            user, _is_new = get_or_provision_user(claims, "token")
+        session.refresh(user)
+
+        assert user.idp_subject == "subject-jit"
+        assert user.last_active_on == later
 
     def test_email_linking_is_disabled_by_default(
         self, app, session, monkeypatch, default_user, claims, userinfo

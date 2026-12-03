@@ -446,6 +446,9 @@ def test_status_report_can_send_email(base_app):
     """Test that status reports still use the shared SMTP email helper."""
 
     class Status:
+        def __init__(self, until=None):
+            pass
+
         def get_status(self):
             return {"ok": True}
 
@@ -473,8 +476,10 @@ def test_status_report_lists_sections_in_order(app, user0):
         result = _invoke_status_report(app, [])
 
     assert result.exit_code == 0, result.output
+    assert "Generated at " in result.output
+    yesterday = naive_utcnow().date() - datetime.timedelta(days=1)
     assert "total_users: 1" in result.output
-    assert "new_users_last_1_day: 1" in result.output
+    assert f"new_users_last_1_day: 1 (since {yesterday.isoformat()})" in result.output
     assert "total_workflows: 0" in result.output
     assert "stuck_pending_workflows: 0" in result.output
     assert "open_interactive_sessions: 0" in result.output
@@ -502,6 +507,9 @@ def test_status_report_exits_with_error(base_app, status_error, email_error, mes
     """Test that a failed status report is visible in the exit code."""
 
     class Status:
+        def __init__(self, until=None):
+            pass
+
         def get_status(self):
             if status_error:
                 raise status_error

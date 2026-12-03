@@ -8,7 +8,7 @@
 
 """REANA-Server cluster status tests."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -18,6 +18,7 @@ from reana_db.models import InteractiveSession, RunStatus, User, Workflow
 from reana_server.status import (
     ClusterHealth,
     CurrentStatus,
+    PeriodCount,
     PodsStatus,
     UsersStatus,
     WorkflowsStatus,
@@ -145,25 +146,50 @@ def test_workflow_health_shows_dask_when_enabled(workflow_health):
     }
 
 
-def test_users_status_counts_new_users(session, user0, user1, user2):
-    """User statistics count all accounts and those created recently."""
-    now = naive_utcnow()
+def _period_counts(today, *counts):
+    """Return the expected counts for the 1, 7 and 30 day periods."""
+    return [
+        PeriodCount(count, today - timedelta(days=days))
+        for count, days in zip(counts, (1, 7, 30))
+    ]
+
+
+def test_period_count_shows_the_first_day_of_its_period():
+    """Report lines show each count together with the day its period starts."""
+    assert str(PeriodCount(12, date(2026, 11, 26))) == "12 (since 2026-11-26)"
+
+
+def test_users_status_counts_new_and_active_users(session, user0, user1, user2):
+    """User statistics count all accounts and those created or active recently."""
+    today = naive_utcnow().date()
+    midnight = datetime.combine(today, time.min)
     user3 = User(email="user3@reana.io")
     session.add(user3)
-    user1.created = now - timedelta(days=3)
-    user2.created = now - timedelta(days=20)
-    user3.created = now - timedelta(days=40)
+    # Periods start at 00:00 UTC, so a cutoff day counts in full.
+    user1.created = midnight - timedelta(days=7)
+    user2.created = midnight - timedelta(days=7, seconds=1)
+    user3.created = midnight - timedelta(days=40)
+    # user0 has never been seen.
+    user1.last_active_on = today - timedelta(days=1)
+    user2.last_active_on = today - timedelta(days=8)
+    user3.last_active_on = today - timedelta(days=7)
     session.commit()
 
-    assert UsersStatus().get_status() == {
-        "total_users": 4,
-        "new_users_last_1_day": 1,
-        "new_users_last_7_days": 2,
-        "new_users_last_30_days": 3,
-    }
+    active = _period_counts(today, 1, 2, 3)
+    new = _period_counts(today, 1, 2, 3)
+    # Listed from the broadest to the narrowest group, as in the report.
+    assert list(UsersStatus().get_status().items()) == [
+        ("total_users", 4),
+        ("active_users_last_1_day", active[0]),
+        ("active_users_last_7_days", active[1]),
+        ("active_users_last_30_days", active[2]),
+        ("new_users_last_1_day", new[0]),
+        ("new_users_last_7_days", new[1]),
+        ("new_users_last_30_days", new[2]),
+    ]
 
 
-def test_workflows_status_counts_all_and_new_workflows(
+def test_workflows_status_counts_all_and_created_workflows(
     session,
     sample_serial_workflow_in_db,
     sample_yadage_workflow_in_db,
@@ -175,12 +201,26 @@ def test_workflows_status_counts_all_and_new_workflows(
     sample_serial_workflow_in_db_owned_by_user1.created = now - timedelta(days=40)
     session.commit()
 
+    new = _period_counts(now.date(), 1, 2, 2)
     assert WorkflowsStatus().get_status() == {
         "total_workflows": 3,
-        "new_workflows_last_1_day": 1,
-        "new_workflows_last_7_days": 2,
-        "new_workflows_last_30_days": 2,
+        "created_workflows_last_1_day": new[0],
+        "created_workflows_last_7_days": new[1],
+        "created_workflows_last_30_days": new[2],
     }
+
+
+def test_report_sections_count_from_the_same_day(
+    session, user0, sample_serial_workflow_in_db
+):
+    """Sections counted up to one moment share their first days."""
+    just_before_midnight = datetime(2026, 12, 3, 23, 59, 59)
+
+    users = UsersStatus(until=just_before_midnight).get_status()
+    workflows = WorkflowsStatus(until=just_before_midnight).get_status()
+
+    assert users["new_users_last_1_day"].since == date(2026, 12, 2)
+    assert workflows["created_workflows_last_1_day"].since == date(2026, 12, 2)
 
 
 def test_current_status_counts_running_queued_and_stuck_workflows(

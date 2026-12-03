@@ -24,7 +24,7 @@ from reana_server.auth.errors import (
     ProvisioningError,
 )
 from reana_server.auth.tokens import require_role, validate_access_token
-from reana_server.auth.provision import get_or_provision_user
+from reana_server.auth.provision import get_or_provision_user, record_user_activity
 
 __all__ = (
     "AuthError",
@@ -34,6 +34,7 @@ __all__ = (
     "MissingRoleError",
     "ProvisioningError",
     "get_or_provision_user",
+    "record_user_activity",
     "require_role",
     "validate_access_token",
 )

@@ -21,12 +21,14 @@ import re
 
 from reana_db.database import Session
 from reana_db.models import User
-from sqlalchemy.exc import IntegrityError, InvalidRequestError
+from sqlalchemy import func, or_, update
+from sqlalchemy.exc import IntegrityError, InvalidRequestError, SQLAlchemyError
 
 from reana_server.auth.errors import ProvisioningError
 from reana_server.auth.config import get_auth_config
 from reana_server.auth.tokens import require_role
 from reana_server.auth.userinfo import fetch_userinfo
+from reana_server.utils import naive_utcnow
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -236,6 +238,47 @@ def get_or_provision_user(claims, token, userinfo=None):
     :raises IntegrityError: for database integrity failures that do not leave
         a concurrently committed user with the same immutable IdP identity.
     """
+    user, is_new = _get_or_provision_user(claims, token, userinfo)
+    if not is_new:
+        # New and newly linked accounts record their activity when saved.
+        record_user_activity(user)
+    return user, is_new
+
+
+def record_user_activity(user):
+    """Set ``user.last_active_on`` to today's UTC date unless already set.
+
+    This writes at most once per user and UTC day. Write in the request's own
+    session, so that the request never needs a second database connection,
+    and use a plain ``UPDATE`` so that ``User.updated`` keeps recording
+    profile changes only. Repeat the date check in SQL so that concurrent
+    requests write at most once. Log a failure rather than raising it, so
+    that a lost activity date never fails an authenticated request.
+
+    :param user: a user loaded in the current session, so that reading its
+        identifier and activity date needs no database access.
+    """
+    user_id, last_active_on = user.id_, user.last_active_on
+    today = naive_utcnow().date()
+    if last_active_on is not None and last_active_on >= today:
+        return
+    try:
+        Session.execute(
+            update(User)
+            .where(
+                User.id_ == user_id,
+                or_(User.last_active_on.is_(None), User.last_active_on < today),
+            )
+            .values(last_active_on=today)
+        )
+        Session.commit()
+    except SQLAlchemyError as error:
+        Session.rollback()
+        logging.warning("Could not record activity of user %s: %s", user_id, error)
+
+
+def _get_or_provision_user(claims, token, userinfo):
+    """Return ``(user, is_new)``; see :func:`get_or_provision_user`."""
     sub, iss = claims["sub"], claims["iss"]
     _validated_identity_claim(sub, "subject")
     _validated_identity_claim(iss, "issuer")
@@ -252,6 +295,8 @@ def get_or_provision_user(claims, token, userinfo=None):
     userinfo = userinfo or fetch_userinfo(token)
     verify_userinfo_subject(claims, userinfo)
     email = _validated_email(userinfo)
+    # The first login is the account's first activity.
+    today = naive_utcnow().date()
     try:
         existing = Session.query(User).filter_by(email=email).one_or_none()
         if existing is not None:
@@ -277,6 +322,10 @@ def get_or_provision_user(claims, token, userinfo=None):
                     "issuer/domain. Please contact the administrators."
                 )
             user = _link_existing_user(existing, sub, iss, userinfo)
+            # Keep a later date that an overlapping request may have stored.
+            user.last_active_on = func.greatest(
+                func.coalesce(User.last_active_on, today), today
+            )
         else:
             user = User(
                 email=email,
@@ -284,6 +333,7 @@ def get_or_provision_user(claims, token, userinfo=None):
                 username=_sanitize_claim(userinfo.get("preferred_username", email)),
                 idp_issuer=iss,
                 idp_subject=sub,
+                last_active_on=today,
             )
             Session.add(user)
             logging.info("Provisioned new user for email %s (JIT).", email)
