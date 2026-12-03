@@ -8,13 +8,21 @@
 
 """REANA-Server cluster status tests."""
 
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+from reana_db.models import InteractiveSession, RunStatus, User, Workflow
 
-from reana_server.auth.errors import SessionUnavailableError
-from reana_server.status import ClusterHealth, PodsStatus, UsersStatus
+from reana_server.status import (
+    ClusterHealth,
+    CurrentStatus,
+    PodsStatus,
+    UsersStatus,
+    WorkflowsStatus,
+)
+from reana_server.utils import naive_utcnow
 
 
 @pytest.fixture
@@ -137,22 +145,90 @@ def test_workflow_health_shows_dask_when_enabled(workflow_health):
     }
 
 
-@pytest.mark.parametrize(
-    ("auth_overrides", "count_error", "expected"),
-    [
-        ({"bff_enabled": False}, None, 0),
-        ({"issuer": ""}, None, "unavailable"),
-        ({}, SessionUnavailableError("Session store is down."), "unavailable"),
-    ],
-)
-def test_active_web_users_when_sessions_cannot_be_counted(
-    base_app, auth_overrides, count_error, expected
+def test_users_status_counts_new_users(session, user0, user1, user2):
+    """User statistics count all accounts and those created recently."""
+    now = naive_utcnow()
+    user3 = User(email="user3@reana.io")
+    session.add(user3)
+    user1.created = now - timedelta(days=3)
+    user2.created = now - timedelta(days=20)
+    user3.created = now - timedelta(days=40)
+    session.commit()
+
+    assert UsersStatus().get_status() == {
+        "total_users": 4,
+        "new_users_last_1_day": 1,
+        "new_users_last_7_days": 2,
+        "new_users_last_30_days": 3,
+    }
+
+
+def test_workflows_status_counts_all_and_new_workflows(
+    session,
+    sample_serial_workflow_in_db,
+    sample_yadage_workflow_in_db,
+    sample_serial_workflow_in_db_owned_by_user1,
 ):
-    """Zero web users is only reported when browser login is disabled."""
-    with base_app.app_context(), patch.dict(
-        base_app.config["REANA_AUTH"], auth_overrides
-    ), patch("reana_server.auth.sessions.count_sessions", side_effect=count_error):
-        assert UsersStatus().active_web_users() == expected
+    """Workflow statistics mirror the user statistics."""
+    now = naive_utcnow()
+    sample_yadage_workflow_in_db.created = now - timedelta(days=3)
+    sample_serial_workflow_in_db_owned_by_user1.created = now - timedelta(days=40)
+    session.commit()
+
+    assert WorkflowsStatus().get_status() == {
+        "total_workflows": 3,
+        "new_workflows_last_1_day": 1,
+        "new_workflows_last_7_days": 2,
+        "new_workflows_last_30_days": 2,
+    }
+
+
+def test_current_status_counts_running_queued_and_stuck_workflows(
+    session,
+    sample_serial_workflow_in_db,
+    sample_yadage_workflow_in_db,
+    sample_serial_workflow_in_db_owned_by_user1,
+):
+    """The current workload lists running, queued and stuck workflows and sessions."""
+    long_ago = datetime.now() - timedelta(days=2)
+
+    def _set(workflow, **values):
+        # A bulk update keeps ``updated`` in the past and skips status events.
+        session.query(Workflow).filter_by(id_=workflow.id_).update(
+            values, synchronize_session=False
+        )
+
+    _set(
+        sample_serial_workflow_in_db,
+        status=RunStatus.running,
+        run_started_at=long_ago,
+        updated=long_ago,
+    )
+    _set(sample_yadage_workflow_in_db, status=RunStatus.queued)
+    _set(
+        sample_serial_workflow_in_db_owned_by_user1,
+        status=RunStatus.pending,
+        updated=long_ago,
+    )
+    for name, status in (("open", RunStatus.running), ("closed", RunStatus.stopped)):
+        session.add(
+            InteractiveSession(
+                name=name,
+                path=f"/{name}",
+                owner_id=sample_serial_workflow_in_db.owner_id,
+                session_secret=f"{name}-secret",
+                status=status,
+            )
+        )
+    session.commit()
+
+    assert CurrentStatus().get_status() == {
+        "running_workflows": 1,
+        "queued_workflows": 1,
+        "stuck_running_workflows": 1,
+        "stuck_pending_workflows": 1,
+        "open_interactive_sessions": 1,
+    }
 
 
 def test_pods_status_lists_succeeded_pods():

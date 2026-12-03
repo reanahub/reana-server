@@ -16,7 +16,6 @@ import uuid
 from unittest.mock import ANY, MagicMock, Mock, patch
 
 import click
-import fakeredis
 import pytest
 from click.testing import CliRunner
 from flask.cli import ScriptInfo
@@ -48,6 +47,7 @@ from reana_server.reana_admin.options import (
 import reana_server.auth.sessions as sessions_module
 from reana_server.auth.errors import InvalidTokenError
 from reana_server.decorators import _get_user_from_gitlab_secret
+from reana_server.status import STATUS_OBJECT_TYPES
 from reana_server.utils import naive_utcnow
 
 
@@ -459,18 +459,28 @@ def test_status_report_can_send_email(base_app):
     assert send_email.call_args.args[0] == "admin@example.org"
 
 
-def test_status_report_counts_active_web_users(base_app):
-    """Test that the report sets up the app context needed to count sessions."""
-    fake_redis = fakeredis.FakeRedis(decode_responses=True)
-    fake_redis.set("reana:bff:session:one", "{}")
-    fake_redis.set("reana:bff:session:one:lock", "1")
-    with patch.dict(
-        base_app.extensions, {sessions_module._REDIS_EXTENSION: fake_redis}
-    ), patch.dict(sessions_module._count_sessions_cache, {"at": 0.0}):
-        result = _invoke_status_report(base_app, ["--type", "users"])
+def test_status_report_lists_sections_in_order(app, user0):
+    """Test that the report sets up the app context and orders its sections."""
+    with patch(
+        "reana_server.reana_admin.cli.STATUS_OBJECT_TYPES",
+        # Keep the real order, minus the sections that need Kubernetes.
+        {
+            key: status_type
+            for key, status_type in STATUS_OBJECT_TYPES.items()
+            if key in {"users", "workflows", "current"}
+        },
+    ):
+        result = _invoke_status_report(app, [])
 
     assert result.exit_code == 0, result.output
-    assert "active_web_users: 1" in result.output
+    assert "total_users: 1" in result.output
+    assert "new_users_last_1_day: 1" in result.output
+    assert "total_workflows: 0" in result.output
+    assert "stuck_pending_workflows: 0" in result.output
+    assert "open_interactive_sessions: 0" in result.output
+    sections = ["USERS", "WORKFLOWS", "CURRENT"]
+    positions = [result.output.index(f"\n{section}\n") for section in sections]
+    assert positions == sorted(positions)
 
 
 @pytest.mark.parametrize(

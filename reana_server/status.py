@@ -38,16 +38,47 @@ from reana_db.models import (
     ResourceType,
     ResourceUnit,
     RunStatus,
+    User,
     UserResource,
     Workflow,
 )
-from sqlalchemy import desc
+from sqlalchemy import desc, func
 
 from reana_server.config import (
     DASK_ENABLED,
     REANA_KUBERNETES_JOBS_MEMORY_LIMIT_IN_BYTES,
     SUPPORTED_COMPUTE_BACKENDS,
 )
+from reana_server.utils import naive_utcnow
+
+ACTIVITY_PERIODS = (
+    ("last_1_day", timedelta(days=1)),
+    ("last_7_days", timedelta(days=7)),
+    ("last_30_days", timedelta(days=30)),
+)
+"""Rolling time windows for the user and workflow activity statistics."""
+
+
+def _count_total_and_created(model):
+    """Count all rows of ``model`` and those created in each activity period.
+
+    A single query keeps the total and the period counts consistent and
+    reads the table only once.
+    """
+    now = naive_utcnow()
+    total, *created = (
+        Session.query(
+            func.count(),
+            *(
+                func.count().filter(model.created >= now - period)
+                for _, period in ACTIVITY_PERIODS
+            ),
+        )
+        .select_from(model)
+        .one()
+    )
+    labels = (label for label, _ in ACTIVITY_PERIODS)
+    return total, dict(zip(labels, created))
 
 
 class REANAStatus:
@@ -188,34 +219,13 @@ class UsersStatus(REANAStatus):
         """
         super().__init__(from_=from_, until=until, user=user)
 
-    def active_web_users(self):
-        """Get the number of active web users (BFF sessions in Redis).
-
-        Return ``"unavailable"`` when the sessions cannot be counted, rather
-        than a misleading zero.
-        """
-        from flask import current_app
-
-        from reana_server.auth.sessions import count_sessions
-
-        auth_config = current_app.config["REANA_AUTH"]
-        if not auth_config["bff_enabled"]:
-            return 0
-        if not auth_config["issuer"]:
-            # Processes without the OIDC configuration, such as the system
-            # status CronJob, cannot tell whether browser sessions are in use.
-            return "unavailable"
-        try:
-            return count_sessions()
-        except Exception as error:
-            logging.warning("Could not count BFF sessions: %s", error)
-            return "unavailable"
-
     def get_status(self):
         """Get status summary for REANA users."""
-        return {
-            "active_web_users": self.active_web_users(),
-        }
+        total, created = _count_total_and_created(User)
+        status = {"total_users": total}
+        for label, count in created.items():
+            status[f"new_users_{label}"] = count
+        return status
 
 
 class WorkflowsStatus(REANAStatus):
@@ -238,12 +248,6 @@ class WorkflowsStatus(REANAStatus):
     def get_workflows_by_status(self, status):
         """Get the number of workflows in status ``status``."""
         number = Session.query(Workflow).filter(Workflow.status == status).count()
-
-        return number
-
-    def restarted_workflows(self):
-        """Get the number of restarted workflows."""
-        number = Session.query(Workflow).filter(Workflow.restart).count()
 
         return number
 
@@ -272,22 +276,29 @@ class WorkflowsStatus(REANAStatus):
 
         return number
 
-    def git_workflows(self):
-        """Get the number of Git based workflows."""
-        number = Session.query(Workflow).filter(Workflow.git_repo != "").count()
-
-        return number
-
     def get_status(self):
         """Get status summary for REANA workflows."""
+        total, created = _count_total_and_created(Workflow)
+        status = {"total_workflows": total}
+        for label, count in created.items():
+            status[f"new_workflows_{label}"] = count
+        return status
+
+
+class CurrentStatus(REANAStatus):
+    """Class to retrieve the current REANA workload that may need attention."""
+
+    def get_status(self):
+        """Get the running, queued and stuck workflows and open sessions."""
+        workflows = WorkflowsStatus()
         return {
-            "running": self.get_workflows_by_status(RunStatus.running),
-            "finished": self.get_workflows_by_status(RunStatus.finished),
-            "stuck in running": self.stuck_in_running_workflows(),
-            "stuck in pending": self.stuck_in_pending_workflows(),
-            "queued": self.get_workflows_by_status(RunStatus.queued),
-            "restarts": self.restarted_workflows(),
-            "git_source": self.git_workflows(),
+            "running_workflows": workflows.get_workflows_by_status(RunStatus.running),
+            "queued_workflows": workflows.get_workflows_by_status(RunStatus.queued),
+            "stuck_running_workflows": workflows.stuck_in_running_workflows(),
+            "stuck_pending_workflows": workflows.stuck_in_pending_workflows(),
+            # Sessions stay ``created`` until their pod is seen running, so
+            # count every open session rather than only ``running`` ones.
+            "open_interactive_sessions": InteractiveSessionsStatus().get_active(),
         }
 
 
@@ -757,14 +768,18 @@ class ClusterHealthSchema(Schema):
 
 
 STATUS_OBJECT_TYPES = {
-    "interactive-sessions": InteractiveSessionsStatus,
-    "workflows": WorkflowsStatus,
     "users": UsersStatus,
-    "system": SystemStatus,
-    "storage": StorageStatus,
-    "nodes": NodesStatus,
-    "pods": PodsStatus,
+    "workflows": WorkflowsStatus,
+    "current": CurrentStatus,
     "jobs": JobsStatus,
+    "pods": PodsStatus,
+    "nodes": NodesStatus,
+    "storage": StorageStatus,
+    "system": SystemStatus,
     "quota-usage": QuotaUsageStatus,
 }
-"""High level REANA objects to extract information from."""
+"""High level REANA objects to extract information from, in report order.
+
+Usage statistics come first, then the current workload that may need
+attention, then the infrastructure status.
+"""

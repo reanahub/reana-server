@@ -30,7 +30,6 @@ from reana_server.factory import (
     handle_args_validation_error,
 )
 from reana_server.rest.auth import _bff_active
-from reana_server.status import UsersStatus
 
 _TEST_ORIGIN = "https://example.com:30443"
 _GUEST_LIMIT = "1 per second"
@@ -255,7 +254,6 @@ def test_factory_auth_override_reaches_all_auth_subsystems():
     """Factory auth overrides configure every runtime consumer and cache."""
     issuer = "https://override.example.org/realms/reana"
     redis_client = Mock()
-    redis_client.scan_iter.return_value = ["reana:bff:session:one"]
     app = _make_app(
         {
             "REANA_AUTH": {
@@ -294,7 +292,6 @@ def test_factory_auth_override_reaches_all_auth_subsystems():
             "user@example.org",
             {"email_verified": True},
         )
-        assert UsersStatus().active_web_users() == 1
 
     with patch("reana_server.rest.config.REANAConfig.load", return_value={}):
         response = app.test_client().get("/api/config")
