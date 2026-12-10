@@ -1585,7 +1585,6 @@ def get_workflow_specification(workflow_id_or_name, user):  # noqa
                       "results/greetings.txt"
                     ]
                   },
-                  "version": "0.3.0",
                   "workflow": {
                     "specification": {
                       "steps": [
