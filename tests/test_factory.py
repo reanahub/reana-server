@@ -922,6 +922,23 @@ def test_workflow_start_after_creation_is_not_rate_limited():
     assert statuses == [401, 401]
 
 
+def test_default_slow_limit_allows_running_workflows_in_a_row():
+    """A script can run several workflows right after each other."""
+    import reana_server.config as server_config
+
+    statuses = _post_slow_requests(
+        [
+            ("POST", "/api/workflows"),
+            ("POST", "/api/workflows/first-analysis/start"),
+            ("POST", "/api/workflows"),
+            ("POST", "/api/workflows/second-analysis/start"),
+        ],
+        slow_limit=server_config.REANA_RATELIMIT_SLOW,
+    )
+
+    assert statuses == [401, 401, 401, 401]
+
+
 def test_workflow_starts_share_one_rate_limit_counter():
     """Both ways to start a workflow stay limited by one slow-limit slot."""
     statuses = _post_slow_requests(

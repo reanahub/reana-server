@@ -239,12 +239,12 @@ def _rate_limit_key():
     The key never includes client-supplied values such as the OAuth state:
     a state is free to obtain, so it must not select a fresh counter.
 
-    Starting a workflow has its own counter. ``reana-client run`` creates a
-    workflow, uploads its inputs and starts it, often within one window of
-    ``REANA_RATELIMIT_SLOW``. If the start shared the counter of the creation,
-    the server would refuse it. Launch, validation, creation and restart keep
-    one shared counter. A start can also create a validation Job, thus one
-    user can create up to two validation Jobs in one window.
+    Starting a workflow has its own counter, so that ``reana-client run`` can
+    create a workflow and start it right afterwards. A plain restart calls the
+    same endpoint, so it uses this counter too. Launch, validation, creation
+    and a restart with a new specification share another counter. Requests of
+    both groups can create validation Jobs, and each of the two counters allows
+    the configured ``REANA_RATELIMIT_SLOW``.
 
     Accepted tradeoff: this replaces the previous IP-only bucket with no
     residual per-IP ceiling behind it, so an issuer that allows open

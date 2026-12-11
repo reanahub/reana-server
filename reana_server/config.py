@@ -424,7 +424,7 @@ RATELIMIT_GUEST_USER = _get_rate_limit("REANA_RATELIMIT_GUEST_USER", "20 per sec
 RATELIMIT_AUTHENTICATED_USER = _get_rate_limit(
     "REANA_RATELIMIT_AUTHENTICATED_USER", "20 per second"
 )
-REANA_RATELIMIT_SLOW = _get_rate_limit("REANA_RATELIMIT_SLOW", "1/5 second")
+REANA_RATELIMIT_SLOW = _get_rate_limit("REANA_RATELIMIT_SLOW", "3 per second")
 REANA_RATELIMIT_SLOWER = _get_rate_limit("REANA_RATELIMIT_SLOWER", "30 per minute")
 REANA_RATELIMIT_SLOWEST = _get_rate_limit("REANA_RATELIMIT_SLOWEST", "5 per hour")
 REANA_RATELIMIT_LOGIN = _get_rate_limit("REANA_RATELIMIT_LOGIN", "120 per minute")
