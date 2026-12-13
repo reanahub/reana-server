@@ -204,7 +204,10 @@ def _serialize_workspace_mutation(view):
                     workflow_id_or_name, str(user.id_)
                 )
                 lock_key = workflow.workspace_path
+                # Let the view act on the very workflow that is locked.
+                g.reana_locked_workflow = workflow
             except ValueError:
+                g.reana_locked_workflow = None
                 # Preserve the existing proxy contract: the controller remains
                 # authoritative for unknown identifiers. Real server workflows
                 # resolve to their shared workspace and therefore also collide
@@ -3615,6 +3618,21 @@ def upload_file(workflow_id_or_name, user):  # noqa
 
         if not workflow_id_or_name:
             raise ValueError("workflow_id_or_name is not supplied")
+        # Upload into the workflow that the signed-in user owns and that is
+        # locked, and pass its UUID on, so that the controller targets the
+        # same run.
+        workflow = g.get("reana_locked_workflow")
+        if workflow is None:
+            return (
+                jsonify(
+                    {
+                        "message": "Workflow {} does not exist.".format(
+                            workflow_id_or_name
+                        )
+                    }
+                ),
+                404,
+            )
 
         forwarded_stream = RequestStreamWithLen(upload_stream, upload_size)
         prevent_disk_quota_excess(
@@ -3622,7 +3640,7 @@ def upload_file(workflow_id_or_name, user):  # noqa
         )
         api_url = current_rwc_api_client.swagger_spec.__dict__.get("api_url")
         endpoint = current_rwc_api_client.api.upload_file.operation.path_name.format(
-            workflow_id_or_name=workflow_id_or_name
+            workflow_id_or_name=str(workflow.id_)
         )
         http_response = requests.post(
             urlparse.urljoin(api_url, endpoint),
@@ -3749,10 +3767,23 @@ def download_file(workflow_id_or_name, file_name, user):  # noqa
     try:
         if not workflow_id_or_name:
             raise ValueError("workflow_id_or_name is not supplied")
+        if ".." in file_name.split("/"):
+            return jsonify({"message": "File paths cannot contain '..'."}), 400
+        # Resolve the workflow as the signed-in user, who can also download from
+        # workflows shared with them, and pass its UUID on.
+        try:
+            workflow = _get_workflow_with_uuid_or_name(
+                workflow_id_or_name, str(user.id_), True
+            )
+        except ValueError as error:
+            return jsonify(message=str(error)), 404
         preview = request.args.get("preview", False) or False
         api_url = current_rwc_api_client.swagger_spec.__dict__.get("api_url")
+        # Encode the file name, which can contain characters such as "?" or "#"
+        # that would otherwise change the meaning of the URL.
         endpoint = current_rwc_api_client.api.download_file.operation.path_name.format(
-            workflow_id_or_name=workflow_id_or_name, file_name=file_name
+            workflow_id_or_name=str(workflow.id_),
+            file_name=urlparse.quote(file_name, safe="/"),
         )
         req = requests.get(
             urlparse.urljoin(api_url, endpoint),

@@ -10,6 +10,7 @@
 
 import copy
 import json
+import urllib.parse
 import logging
 import os
 import shutil
@@ -2925,20 +2926,26 @@ def test_shared_workspace_quota_scans_once_for_all_siblings(
     assert {resource.quota_used for resource in resources} == {123}
 
 
-def test_upload_file(app, user0, auth_headers):
+def test_upload_file(sample_serial_workflow_in_db, app, user0, auth_headers):
     """Test upload_file view."""
     with app.test_client() as client:
         with patch("reana_server.rest.workflows.requests"):
             file_content = b"Upload this data."
             res = client.post(
-                url_for("workflows.upload_file", workflow_id_or_name="1"),
+                url_for(
+                    "workflows.upload_file",
+                    workflow_id_or_name=sample_serial_workflow_in_db.id_,
+                ),
                 query_string={"file_name": "test_upload.txt"},
                 input_stream=BytesIO(file_content),
             )
             assert res.status_code == 401
 
             res = client.post(
-                url_for("workflows.upload_file", workflow_id_or_name="1"),
+                url_for(
+                    "workflows.upload_file",
+                    workflow_id_or_name=sample_serial_workflow_in_db.id_,
+                ),
                 headers={"Authorization": "Bearer wrongtoken"},
                 query_string={
                     "file_name": "test_upload.txt",
@@ -2949,7 +2956,10 @@ def test_upload_file(app, user0, auth_headers):
 
             # wrong content type
             res = client.post(
-                url_for("workflows.upload_file", workflow_id_or_name="1"),
+                url_for(
+                    "workflows.upload_file",
+                    workflow_id_or_name=sample_serial_workflow_in_db.id_,
+                ),
                 query_string={
                     "file_name": "test_upload.txt",
                 },
@@ -2959,7 +2969,10 @@ def test_upload_file(app, user0, auth_headers):
             assert res.status_code == 400
             # missing file name
             res = client.post(
-                url_for("workflows.upload_file", workflow_id_or_name="1"),
+                url_for(
+                    "workflows.upload_file",
+                    workflow_id_or_name=sample_serial_workflow_in_db.id_,
+                ),
                 query_string={
                     "file_name": None,
                 },
@@ -2990,7 +3003,10 @@ def test_upload_file(app, user0, auth_headers):
             "reana_server.rest.workflows.prevent_disk_quota_excess"
         ) as quota_check:
             res = client.post(
-                url_for("workflows.upload_file", workflow_id_or_name="1"),
+                url_for(
+                    "workflows.upload_file",
+                    workflow_id_or_name=sample_serial_workflow_in_db.id_,
+                ),
                 query_string={
                     "file_name": "test_upload.txt",
                 },
@@ -3007,7 +3023,10 @@ def test_upload_file(app, user0, auth_headers):
             # Multipart is intentionally not accepted for potentially large
             # workspace data because Werkzeug would spool it before quota.
             res = client.post(
-                url_for("workflows.upload_file", workflow_id_or_name="1"),
+                url_for(
+                    "workflows.upload_file",
+                    workflow_id_or_name=sample_serial_workflow_in_db.id_,
+                ),
                 headers=auth_headers(user0),
                 query_string={
                     "file_name": "multipart-upload.txt",
@@ -3020,7 +3039,10 @@ def test_upload_file(app, user0, auth_headers):
 
             # empty file
             res = client.post(
-                url_for("workflows.upload_file", workflow_id_or_name="1"),
+                url_for(
+                    "workflows.upload_file",
+                    workflow_id_or_name=sample_serial_workflow_in_db.id_,
+                ),
                 query_string={
                     "file_name": "empty.txt",
                 },
@@ -3044,7 +3066,7 @@ def test_upload_file(app, user0, auth_headers):
 
 
 def test_upload_controller_timeout_returns_503_and_releases_lock(
-    app, user0, auth_headers
+    sample_serial_workflow_in_db, app, user0, auth_headers
 ):
     """A stalled controller never strands the workspace mutation lock."""
     from reana_server.rest import workflows
@@ -3067,7 +3089,10 @@ def test_upload_controller_timeout_returns_503_and_releases_lock(
         side_effect=workflows.requests.exceptions.Timeout(),
     ):
         response = client.post(
-            url_for("workflows.upload_file", workflow_id_or_name="1"),
+            url_for(
+                "workflows.upload_file",
+                workflow_id_or_name=sample_serial_workflow_in_db.id_,
+            ),
             headers={**auth_headers(user0), "Content-Type": "application/octet-stream"},
             query_string={
                 "file_name": "input.dat",
@@ -3079,14 +3104,14 @@ def test_upload_controller_timeout_returns_503_and_releases_lock(
     assert entered == ["enter", "exit"]
 
 
-def test_download_file(app, user0, auth_headers):
+def test_download_file(sample_serial_workflow_in_db, app, user0, auth_headers):
     """Test download_file view."""
     with app.test_client() as client:
         with patch("reana_server.rest.workflows.requests"):
             res = client.get(
                 url_for(
                     "workflows.download_file",
-                    workflow_id_or_name="1",
+                    workflow_id_or_name=sample_serial_workflow_in_db.id_,
                     file_name="test_download",
                 ),
                 query_string={
@@ -3099,7 +3124,7 @@ def test_download_file(app, user0, auth_headers):
             res = client.get(
                 url_for(
                     "workflows.download_file",
-                    workflow_id_or_name="1",
+                    workflow_id_or_name=sample_serial_workflow_in_db.id_,
                     file_name="test_download",
                 ),
                 headers={"Authorization": "Bearer wrongtoken"},
@@ -3120,7 +3145,7 @@ def test_download_file(app, user0, auth_headers):
             res = client.get(
                 url_for(
                     "workflows.download_file",
-                    workflow_id_or_name="1",
+                    workflow_id_or_name=sample_serial_workflow_in_db.id_,
                     file_name="test_download",
                 ),
                 headers=auth_headers(user0),
@@ -3128,6 +3153,138 @@ def test_download_file(app, user0, auth_headers):
 
             requests_client.get.assert_called_once()
             assert requests_client.get.return_value.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "file_name",
+    ["results?.txt", "run #1.txt", "100% done.txt", "my results/run 2?.csv"],
+)
+def test_download_file_encodes_names(
+    app, user0, auth_headers, sample_serial_workflow_in_db, file_name
+):
+    """Pass file names with special characters to RWC intact."""
+    workflow = sample_serial_workflow_in_db
+    response_mock = Mock(status_code=200, headers={"Content-Type": "text/plain"})
+    response_mock.iter_content = Mock(return_value=[b"content"])
+    requests_mock = Mock()
+    requests_mock.get = Mock(return_value=response_mock)
+    with app.test_client() as client, patch(
+        "reana_server.rest.workflows.requests", requests_mock
+    ):
+        res = client.get(
+            url_for(
+                "workflows.download_file",
+                workflow_id_or_name=workflow.name,
+                file_name=file_name,
+            ),
+            headers=auth_headers(user0),
+        )
+    assert res.status_code == 200
+    url = urllib.parse.urlsplit(requests_mock.get.call_args.args[0])
+    assert url.query == "" and url.fragment == ""
+    workflow_part, _, file_part = url.path.partition("/workspace/")
+    assert workflow_part.rsplit("/", 1)[1] == str(workflow.id_)
+    assert urllib.parse.unquote(file_part) == file_name
+    assert requests_mock.get.call_args.kwargs["params"]["user"] == str(user0.id_)
+
+
+@pytest.mark.parametrize("dots", ["..", "%2E%2E"])
+def test_download_file_refuses_parent_directories(
+    app, user0, auth_headers, sample_serial_workflow_in_db, dots
+):
+    """Refuse file paths with '..' segments before calling RWC."""
+    requests_mock = Mock()
+    with app.test_client() as client, patch(
+        "reana_server.rest.workflows.requests", requests_mock
+    ):
+        path = url_for(
+            "workflows.download_file",
+            workflow_id_or_name=sample_serial_workflow_in_db.id_,
+            file_name="results/DOTS/secret.txt",
+        ).replace("DOTS", dots)
+        res = client.get(path, headers=auth_headers(user0))
+    assert res.status_code == 400
+    requests_mock.get.assert_not_called()
+
+
+@pytest.mark.parametrize("shared,status", [(True, 200), (False, 404)])
+def test_download_file_access(
+    app,
+    session,
+    user0,
+    user2,
+    auth_headers,
+    sample_serial_workflow_in_db,
+    shared,
+    status,
+):
+    """Let users download from workflows shared with them, and only those."""
+    workflow = sample_serial_workflow_in_db
+    if shared:
+        session.add(UserWorkflow(workflow_id=workflow.id_, user_id=user2.id_))
+        session.commit()
+    response_mock = Mock(status_code=200, headers={"Content-Type": "text/plain"})
+    response_mock.iter_content = Mock(return_value=[b"content"])
+    requests_mock = Mock()
+    requests_mock.get = Mock(return_value=response_mock)
+    with app.test_client() as client, patch(
+        "reana_server.rest.workflows.requests", requests_mock
+    ):
+        res = client.get(
+            url_for(
+                "workflows.download_file",
+                workflow_id_or_name=workflow.id_,
+                file_name="result.txt",
+            ),
+            headers=auth_headers(user2),
+        )
+    assert res.status_code == status
+    if shared:
+        assert str(workflow.id_) in requests_mock.get.call_args.args[0]
+    else:
+        requests_mock.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "uploader,status", [("owner", 200), ("shared", 404), ("other", 404)]
+)
+def test_upload_file_access(
+    app,
+    session,
+    user0,
+    user2,
+    auth_headers,
+    sample_serial_workflow_in_db,
+    uploader,
+    status,
+):
+    """Upload only into own workflows, forwarding the locked workflow's UUID."""
+    from reana_server.rest import workflows
+
+    workflow = sample_serial_workflow_in_db
+    if uploader == "shared":
+        session.add(UserWorkflow(workflow_id=workflow.id_, user_id=user2.id_))
+        session.commit()
+    user = user0 if uploader == "owner" else user2
+    response_mock = Mock(status_code=200)
+    response_mock.json = Mock(return_value={"message": "uploaded"})
+    with app.test_client() as client, patch.object(
+        workflows, "prevent_disk_quota_excess"
+    ), patch.object(workflows.requests, "post", return_value=response_mock) as post:
+        res = client.post(
+            url_for("workflows.upload_file", workflow_id_or_name=workflow.name),
+            headers={**auth_headers(user), "Content-Type": "application/octet-stream"},
+            query_string={"file_name": "input?.dat"},
+            input_stream=BytesIO(b"payload"),
+        )
+    assert res.status_code == status
+    if uploader == "owner":
+        url = urllib.parse.urlsplit(post.call_args.args[0])
+        assert url.query == ""
+        assert url.path.split("/")[-2] == str(workflow.id_)
+        assert post.call_args.kwargs["params"]["file_name"] == "input?.dat"
+    else:
+        post.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -3139,7 +3296,13 @@ def test_download_file(app, user0, auth_headers):
     ],
 )
 def test_download_file_framing_headers(
-    app, user0, auth_headers, content_type, frame_options, frame_ancestors
+    sample_serial_workflow_in_db,
+    app,
+    user0,
+    auth_headers,
+    content_type,
+    frame_options,
+    frame_ancestors,
 ):
     """Only PDF previews may be embedded, and only by REANA's own pages."""
     rwc_response = Mock()
@@ -3154,7 +3317,7 @@ def test_download_file_framing_headers(
         res = client.get(
             url_for(
                 "workflows.download_file",
-                workflow_id_or_name="1",
+                workflow_id_or_name=sample_serial_workflow_in_db.id_,
                 file_name="results/plot",
             ),
             headers=auth_headers(user0),
@@ -3176,7 +3339,7 @@ def test_download_file_framing_headers(
     ],
 )
 def test_download_file_sandboxes_html(
-    app, user0, auth_headers, content_type, sandboxed
+    sample_serial_workflow_in_db, app, user0, auth_headers, content_type, sandboxed
 ):
     """HTML files get a sandboxed policy allowing their inline scripts."""
     rwc_response = Mock()
@@ -3191,7 +3354,7 @@ def test_download_file_sandboxes_html(
         res = client.get(
             url_for(
                 "workflows.download_file",
-                workflow_id_or_name="1",
+                workflow_id_or_name=sample_serial_workflow_in_db.id_,
                 file_name="results/report.html",
             ),
             headers=auth_headers(user0),
