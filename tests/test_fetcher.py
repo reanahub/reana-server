@@ -1,24 +1,38 @@
 # -*- coding: utf-8 -*-
 #
 # This file is part of REANA.
-# Copyright (C) 2022 CERN.
+# Copyright (C) 2022, 2026 CERN.
 #
 # REANA is free software; you can redistribute it and/or modify it
 # under the terms of the MIT License; see LICENSE file for more details.
 """REANA-Server workflow fetcher tests."""
 
+import datetime
+import http.server
 import os
+import socket
+import ssl
 import subprocess
+import threading
+import time
 from urllib.request import urlretrieve
 import pytest
 from unittest.mock import MagicMock, Mock, patch
 import zipfile
 import struct
 
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from git import Repo
+import urllib3.util.connection
 
 from reana_server.fetcher import (
+    _get_git_network_options,
     _get_github_fetcher,
+    _is_public_address,
+    _is_trusted_source,
     _get_gitlab_fetcher,
     get_fetcher,
     ParsedUrl,
@@ -105,6 +119,7 @@ def test_fetcher_selection(url, expected_fetcher_class, tmp_path):
         ),
     ],
 )
+@patch("reana_server.fetcher.FETCHER_ALLOWED_SCHEMES", ["https", "http", "file"])
 def test_fetcher_git(with_git_ref, spec, tmp_path):
     """Test fetching the workflow specification from a git repository."""
 
@@ -163,6 +178,7 @@ def test_fetcher_git(with_git_ref, spec, tmp_path):
     assert os.path.isfile(expected_path)
 
 
+@patch("reana_server.fetcher.FETCHER_ALLOWED_SCHEMES", ["https", "http", "file"])
 def test_fetcher_git_enforces_temporary_clone_limit(tmp_path):
     """The generic Git fallback is killed before its clone tree grows unbounded."""
     repository_path = tmp_path / "repository"
@@ -620,17 +636,26 @@ def test_workflow_name_generation(url, expected_name, tmp_path):
     assert get_fetcher(url, tmp_path).generate_workflow_name() == expected_name
 
 
+def _mock_session(response):
+    """Return a mocked session whose requests give ``response``."""
+    response_context = MagicMock()
+    response_context.__enter__.return_value = response
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.get.return_value = response_context
+    return session
+
+
 @patch("reana_server.fetcher.FETCHER_MAXIMUM_FILE_SIZE", 100)
 def test_size_limit(tmp_path):
     """Test the maximum file size of the file to be downloaded."""
     mock_request = Mock()
     mock_request.headers = {"Content-Length": 101}
-    mock_request_context_manager = MagicMock()
-    mock_request_context_manager.__enter__.return_value = mock_request
-    mock_requests = Mock()
-    mock_requests.get.return_value = mock_request_context_manager
 
-    with patch("reana_server.fetcher.requests", mock_requests):
+    with patch(
+        "reana_server.fetcher._public_address_session",
+        return_value=_mock_session(mock_request),
+    ):
         with pytest.raises(REANAFetcherError, match="file size exceeded"):
             WorkflowFetcherBase._download_file(YAML_URL, tmp_path)
 
@@ -643,13 +668,458 @@ def test_size_limit_without_content_length(tmp_path):
     mock_request = Mock()
     mock_request.headers = {}
     mock_request.iter_content.return_value = [b"a" * 101]
-    mock_request_context_manager = MagicMock()
-    mock_request_context_manager.__enter__.return_value = mock_request
-    mock_requests = Mock()
-    mock_requests.get.return_value = mock_request_context_manager
 
     file_path = os.path.join(tmp_path, "file")
-    with patch("reana_server.fetcher.requests", mock_requests):
+    with patch(
+        "reana_server.fetcher._public_address_session",
+        return_value=_mock_session(mock_request),
+    ):
         with pytest.raises(REANAFetcherError, match="file size exceeded"):
             WorkflowFetcherBase._download_file(YAML_URL, file_path)
     assert not os.path.exists(file_path)
+
+
+@pytest.mark.parametrize(
+    "address, public",
+    [
+        ("8.8.8.8", True),
+        ("2001:4860:4860::8888", True),
+        ("64:ff9b::8.8.8.8", True),
+        ("127.0.0.1", False),
+        ("10.1.2.3", False),
+        ("172.16.0.1", False),
+        ("192.168.1.1", False),
+        ("169.254.169.254", False),
+        ("100.64.0.1", False),
+        ("0.0.0.0", False),
+        ("240.0.0.1", False),
+        ("224.0.0.1", False),
+        ("::1", False),
+        ("fd00::1", False),
+        ("fe80::1%eth0", False),
+        ("::ffff:10.0.0.1", False),
+        ("64:ff9b::10.0.0.1", False),
+        ("64:ff9b::169.254.169.254", False),
+        ("64:ff9b:1::1", False),
+        ("::ffff:0:10.0.0.1", False),
+        ("::127.0.0.1", False),
+        ("2002:a00:1::1", False),
+        ("2001::1", False),
+    ],
+)
+def test_is_public_address(address, public):
+    """Recognise the addresses of the public internet."""
+    assert _is_public_address(address) is public
+
+
+@pytest.mark.parametrize(
+    "hostname, port, trusted",
+    [
+        ("gitlab.example.org", None, True),
+        ("GitLab.Example.org", 443, True),
+        ("gitlab.example.org", 80, True),
+        ("gitlab.example.org", 9100, False),
+        ("other.example.org", 443, False),
+        (None, 443, False),
+    ],
+)
+def test_trusted_sources(hostname, port, trusted):
+    """Trust only the standard ports of the configured GitLab hosts."""
+    with patch(
+        "reana_server.fetcher.FETCHER_ALLOWED_GITLAB_HOSTNAMES", {"gitlab.Example.org"}
+    ):
+        assert _is_trusted_source(hostname, port) is trusted
+
+
+class _SourceServer:
+    """A local HTTP server serving a specification, or redirecting there first."""
+
+    def __init__(self, redirect_to=None, certificate=None):
+        self.requests = 0
+        self.hosts = []
+        self.clients = []
+        server = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                server.requests += 1
+                server.hosts.append(self.headers["Host"])
+                server.clients.append(self.client_address)
+                if redirect_to and server.requests == 1:
+                    self.send_response(302)
+                    self.send_header("Location", redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"version: 0.9.0\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        if certificate:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*certificate)
+            self.httpd.socket = context.wrap_socket(self.httpd.socket, server_side=True)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def test_download_refuses_non_public_addresses(tmp_path):
+    """Refuse a workflow source outside of the public internet before connecting."""
+    server = _SourceServer()
+    try:
+        url = f"http://127.0.0.1:{server.port}/reana.yaml"
+        output = str(tmp_path / "reana.yaml")
+        with patch(
+            "urllib3.util.connection.create_connection",
+            wraps=urllib3.util.connection.create_connection,
+        ) as create_connection:
+            with pytest.raises(REANAFetcherError, match="publicly reachable"):
+                WorkflowFetcherBase._download_file(url, output)
+            create_connection.assert_not_called()
+            with patch("reana_server.fetcher._is_public_peer", return_value=True):
+                WorkflowFetcherBase._download_file(url, output)
+            assert create_connection.call_args.args[0] == ("127.0.0.1", server.port)
+        assert open(output).read() == "version: 0.9.0\n"
+    finally:
+        server.close()
+
+
+def _create_certificate(directory, host_name):
+    """Create a self-signed certificate for ``host_name``, returning its files."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host_name)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(host_name)]), critical=False
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    certificate_path = directory / "certificate.pem"
+    certificate_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path = directory / "key.pem"
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return str(certificate_path), str(key_path)
+
+
+@pytest.fixture
+def local_public_host():
+    """Resolve every host name to a refusing address, then to the local one."""
+    with patch(
+        "reana_server.fetcher._resolve_public_addresses",
+        return_value=["::1", "127.0.0.1"],
+    ), patch("reana_server.fetcher._is_public_peer", return_value=True):
+        yield
+
+
+def test_download_requests_the_host_name(tmp_path, local_public_host):
+    """Send the host name of the URL in every request of a reused connection."""
+    server = _SourceServer(redirect_to="/redirected.yaml")
+    output = str(tmp_path / "reana.yaml")
+    try:
+        WorkflowFetcherBase._download_file(
+            f"http://source.example.org:{server.port}/reana.yaml", output
+        )
+        assert server.hosts == [f"source.example.org:{server.port}"] * 2
+        assert len(set(server.clients)) == 1
+        assert open(output).read() == "version: 0.9.0\n"
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "check", [{"return_value": False}, {"side_effect": OSError("not connected")}]
+)
+def test_download_closes_refused_connections(tmp_path, local_public_host, check):
+    """Close a connection whose address is refused or cannot be checked."""
+    server = _SourceServer()
+    connections = []
+
+    def connect(*args, **kwargs):
+        connections.append(create_connection(*args, **kwargs))
+        return connections[-1]
+
+    create_connection = urllib3.util.connection.create_connection
+    try:
+        with patch(
+            "urllib3.util.connection.create_connection", side_effect=connect
+        ), patch("reana_server.fetcher._is_public_peer", **check):
+            with pytest.raises(REANAFetcherError):
+                WorkflowFetcherBase._download_file(
+                    f"http://source.example.org:{server.port}/reana.yaml",
+                    str(tmp_path / "reana.yaml"),
+                )
+        assert connections
+        assert all(connection.fileno() == -1 for connection in connections)
+        assert server.requests == 0
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "certificate_host, accepted",
+    [("source.example.org", True), ("another.example.org", False)],
+)
+def test_download_verifies_the_host_name(
+    tmp_path, monkeypatch, local_public_host, certificate_host, accepted
+):
+    """Verify the certificate for the host name of the URL, not for the address."""
+    certificate = _create_certificate(tmp_path, certificate_host)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", certificate[0])
+    server = _SourceServer(certificate=certificate)
+    url = f"https://source.example.org:{server.port}/reana.yaml"
+    output = str(tmp_path / "reana.yaml")
+    try:
+        if accepted:
+            WorkflowFetcherBase._download_file(url, output)
+            assert open(output).read() == "version: 0.9.0\n"
+        else:
+            with pytest.raises(REANAFetcherError):
+                WorkflowFetcherBase._download_file(url, output)
+            assert server.requests == 0
+    finally:
+        server.close()
+
+
+def test_download_refuses_redirects_to_non_public_addresses(tmp_path):
+    """Check the addresses of every connection, also after a redirect."""
+    target = _SourceServer()
+    source = _SourceServer(redirect_to=f"http://127.0.0.1:{target.port}/reana.yaml")
+    try:
+        with patch(
+            "reana_server.fetcher._is_public_peer",
+            side_effect=lambda peer: peer[1] == source.port,
+        ):
+            with pytest.raises(REANAFetcherError, match="publicly reachable"):
+                WorkflowFetcherBase._download_file(
+                    f"http://127.0.0.1:{source.port}/reana.yaml",
+                    str(tmp_path / "reana.yaml"),
+                )
+        assert source.requests == 1
+        assert target.requests == 0
+    finally:
+        source.close()
+        target.close()
+
+
+def test_download_connects_directly_to_trusted_sources(tmp_path):
+    """Connect to trusted sources without checking their addresses."""
+    server = _SourceServer()
+    try:
+        with patch("reana_server.fetcher._is_trusted_source", return_value=True):
+            WorkflowFetcherBase._download_file(
+                f"http://localhost:{server.port}/reana.yaml",
+                str(tmp_path / "reana.yaml"),
+            )
+        assert server.requests == 1
+    finally:
+        server.close()
+
+
+def _address_info(*addresses):
+    """Return ``getaddrinfo()`` results for the given addresses."""
+    return [
+        (
+            socket.AF_INET6 if ":" in address else socket.AF_INET,
+            socket.SOCK_STREAM,
+            6,
+            "",
+            (address, 443),
+        )
+        for address in addresses
+    ]
+
+
+def _resolving(monkeypatch, *addresses):
+    """Make host name lookups return ``addresses``, recording the host names."""
+    hostnames = []
+
+    def getaddrinfo(hostname, *args, **kwargs):
+        hostnames.append(hostname)
+        return _address_info(*addresses)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    return hostnames
+
+
+def test_git_network_options_pin_public_addresses(monkeypatch):
+    """Pin the checked addresses for Git, without redirects, proxies or protocols."""
+    _resolving(monkeypatch, "93.184.215.14", "2606:2800:21f::1")
+    options = _get_git_network_options("https://example.org/repo.git")
+    assert options == [
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "http.proxy=",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.http.allow=always",
+        "-c",
+        "http.curloptResolve=example.org:443:93.184.215.14,[2606:2800:21f::1]",
+    ]
+
+
+def test_git_network_options_pin_ascii_host_names(monkeypatch):
+    """Resolve and pin internationalised host names in their ASCII form."""
+    hostnames = _resolving(monkeypatch, "93.184.215.14")
+    options = _get_git_network_options("https://bücher.example/repo.git")
+    assert hostnames == ["xn--bcher-kva.example"]
+    assert options[-1] == "http.curloptResolve=xn--bcher-kva.example:443:93.184.215.14"
+
+
+@pytest.mark.parametrize(
+    "url, public",
+    [
+        ("https://[2606:2800:21f::1]/repo.git", True),
+        ("https://93.184.215.14:8443/repo.git", True),
+        ("https://[::1]/repo.git", False),
+        ("https://[64:ff9b::10.0.0.1]/repo.git", False),
+        ("http://169.254.169.254/repo.git", False),
+    ],
+)
+def test_git_network_options_check_address_literals(monkeypatch, url, public):
+    """Check IP address literals directly, without pinning them."""
+    hostnames = _resolving(monkeypatch)
+    if public:
+        options = _get_git_network_options(url)
+        assert not any("curloptResolve" in option for option in options)
+    else:
+        with pytest.raises(REANAFetcherError, match="publicly reachable"):
+            _get_git_network_options(url)
+    assert hostnames == []
+
+
+@pytest.mark.parametrize(
+    "addresses", [("10.0.0.1",), ("93.184.215.14", "127.0.0.1"), ()]
+)
+def test_git_network_options_refuse_non_public_addresses(monkeypatch, addresses):
+    """Refuse Git sources resolving to any address outside the public internet."""
+    _resolving(monkeypatch, *addresses)
+    with pytest.raises(REANAFetcherError, match="publicly reachable"):
+        _get_git_network_options("https://example.org/repo.git")
+
+
+def test_git_network_options_refuse_invalid_ports(monkeypatch):
+    """Report an invalid port as a fetching error."""
+    _resolving(monkeypatch, "93.184.215.14")
+    with pytest.raises(REANAFetcherError, match="invalid port"):
+        _get_git_network_options("https://example.org:99999/repo.git")
+
+
+@pytest.mark.parametrize("port, resolved", [("", False), (":9100", True)])
+def test_git_network_options_trust_configured_gitlab_hosts(monkeypatch, port, resolved):
+    """Do not resolve or pin the standard ports of configured GitLab hosts."""
+    hostnames = _resolving(monkeypatch, "93.184.215.14")
+    with patch(
+        "reana_server.fetcher.FETCHER_ALLOWED_GITLAB_HOSTNAMES", {"gitlab.example.org"}
+    ):
+        options = _get_git_network_options(f"https://gitlab.example.org{port}/g/r.git")
+    assert bool(hostnames) is resolved
+    assert any("curloptResolve" in option for option in options) is resolved
+
+
+def test_git_network_options_bound_the_lookup(monkeypatch):
+    """Stop waiting for a host name lookup at the deadline."""
+
+    def slow_getaddrinfo(*args, **kwargs):
+        time.sleep(1)
+        return _address_info("93.184.215.14")
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_getaddrinfo)
+    started = time.monotonic()
+    with pytest.raises(REANAFetcherError, match="Timed-out"):
+        _get_git_network_options(
+            "https://example.org/repo.git", deadline=time.monotonic() + 0.1
+        )
+    assert time.monotonic() - started < 0.9
+    with pytest.raises(REANAFetcherError, match="Timed-out"):
+        _get_git_network_options("https://example.org/repo.git", deadline=started)
+
+
+def test_git_fetch_uses_network_options_and_one_deadline(monkeypatch, tmp_path):
+    """Clone and fetch with pinned addresses, the lookup within the clone deadline."""
+    _resolving(monkeypatch, "93.184.215.14")
+    deadlines = []
+    original_options = _get_git_network_options
+
+    def network_options(url, deadline=None):
+        deadlines.append(deadline)
+        return original_options(url, deadline)
+
+    monkeypatch.setattr(
+        "reana_server.fetcher._get_git_network_options", network_options
+    )
+    commands = []
+    fetcher = WorkflowFetcherGit(
+        ParsedUrl("https://example.org/repo.git"), str(tmp_path / "output"), "v1"
+    )
+
+    def run_bounded_git(command, deadline=None):
+        commands.append(command)
+        deadlines.append(deadline)
+        return len(commands) == 1
+
+    monkeypatch.setattr(fetcher, "_run_bounded_git", run_bounded_git)
+    with pytest.raises(REANAFetcherError, match="Cannot checkout"):
+        fetcher.fetch()
+
+    for command in commands:
+        assert "http.curloptResolve=example.org:443:93.184.215.14" in command
+    assert "clone" in commands[0] and "fetch" in commands[1]
+    assert deadlines[0] is not None and deadlines[0] == deadlines[1]
+
+
+def test_git_runs_without_proxies_or_system_configuration(monkeypatch, tmp_path):
+    """Run Git without proxies and without system or global configuration."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.org:3128")
+    environments = []
+
+    def popen(command, env=None, **kwargs):
+        environments.append(env)
+        raise OSError("not started")
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    fetcher = WorkflowFetcherGit(ParsedUrl(GIT_URL), str(tmp_path / "output"))
+    assert fetcher._run_bounded_git(["git", "clone"]) is False
+    assert environments[0]["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert environments[0]["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert "HTTPS_PROXY" not in environments[0]
+
+
+def test_git_does_not_start_after_the_deadline(monkeypatch, tmp_path):
+    """Do not start Git when the deadline has passed during the lookup."""
+    popen = Mock(side_effect=AssertionError("started"))
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    fetcher = WorkflowFetcherGit(ParsedUrl(GIT_URL), str(tmp_path / "output"))
+    with pytest.raises(REANAFetcherError, match="timed out"):
+        fetcher._run_bounded_git(["git", "clone"], deadline=time.monotonic() - 0.001)
+    popen.assert_not_called()

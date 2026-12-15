@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 #
 # This file is part of REANA.
-# Copyright (C) 2022 CERN.
+# Copyright (C) 2022, 2026 CERN.
 #
 # REANA is free software; you can redistribute it and/or modify it
 # under the terms of the MIT License; see LICENSE file for more details.
@@ -9,10 +9,13 @@
 """REANA Server workflow fetcher."""
 
 from abc import ABC, abstractmethod
+import concurrent.futures
+import ipaddress
 import os
 import posixpath
 import resource
 import shutil
+import socket
 import stat
 import subprocess
 import time
@@ -21,7 +24,11 @@ from urllib.parse import quote, quote_plus, urlparse
 import zipfile
 
 import requests
+from requests.adapters import HTTPAdapter
 from requests.exceptions import HTTPError, Timeout, RequestException
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 import werkzeug.exceptions
 import werkzeug.routing
 
@@ -54,6 +61,249 @@ class REANAFetcherError(Exception):
     def __init__(self, message):
         """Initialize REANAFetcherError exception."""
         self.message = message
+
+
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+"""IPv6 prefix of addresses translated to the embedded IPv4 address (RFC 6052)."""
+
+_SIIT_PREFIX = ipaddress.ip_network("::ffff:0:0/96")
+"""IPv6 prefix of addresses translated to the embedded IPv4 address (RFC 7915)."""
+
+
+def _is_public_address(address: str) -> bool:
+    """Return whether an IP address belongs to the public internet.
+
+    IPv6 addresses that are translated to an embedded IPv4 address are checked
+    as that IPv4 address.
+    """
+    ip_address = ipaddress.ip_address(address.split("%", 1)[0])
+    if ip_address.version == 6:
+        if ip_address.ipv4_mapped:
+            ip_address = ip_address.ipv4_mapped
+        elif ip_address in _NAT64_WELL_KNOWN_PREFIX or ip_address in _SIIT_PREFIX:
+            ip_address = ipaddress.IPv4Address(int(ip_address) & 0xFFFFFFFF)
+    return (
+        ip_address.is_global
+        and not ip_address.is_multicast
+        and not ip_address.is_reserved
+    )
+
+
+def _is_public_peer(peer) -> bool:
+    """Return whether an ``(address, port)`` pair has a public address."""
+    return _is_public_address(peer[0])
+
+
+def _is_trusted_source(hostname: Optional[str], port: Optional[int]) -> bool:
+    """Return whether the operator configured the source as a GitLab host.
+
+    Only the standard HTTP and HTTPS ports of a configured host are trusted.
+    """
+    return (
+        hostname is not None
+        and port in (None, 80, 443)
+        and hostname.lower()
+        in {trusted.lower() for trusted in FETCHER_ALLOWED_GITLAB_HOSTNAMES}
+    )
+
+
+def _non_public_address_error(hostname: Optional[str]) -> REANAFetcherError:
+    """Return the error for a workflow source outside of the public internet."""
+    return REANAFetcherError(
+        f"Cannot fetch the workflow from {hostname}: workflows can only be "
+        "launched from publicly reachable addresses."
+    )
+
+
+def _literal_address(hostname: str) -> Optional[str]:
+    """Return the IP address if the host name is an IP address literal."""
+    try:
+        return str(ipaddress.ip_address(hostname.strip("[]").split("%", 1)[0]))
+    except ValueError:
+        return None
+
+
+def _ascii_hostname(hostname: str) -> str:
+    """Return the ASCII form of a host name, as used in DNS."""
+    try:
+        return hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise REANAFetcherError(f"Cannot resolve the host name {hostname}")
+
+
+def _resolve_public_addresses(hostname: str, port: int, timeout: float) -> List[str]:
+    """Resolve a host name, requiring all its addresses to be public.
+
+    The lookup is bounded by ``timeout`` seconds. IP address literals are
+    checked as they are.
+    """
+    literal = _literal_address(hostname)
+    if literal is not None:
+        addresses = [literal]
+    else:
+        if timeout <= 0:
+            raise REANAFetcherError(
+                "Timed-out while fetching the workflow specification"
+            )
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            address_infos = executor.submit(
+                socket.getaddrinfo,
+                _ascii_hostname(hostname),
+                port,
+                type=socket.SOCK_STREAM,
+            ).result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            raise REANAFetcherError(
+                "Timed-out while fetching the workflow specification"
+            )
+        except (OSError, UnicodeError):
+            raise REANAFetcherError(f"Cannot resolve the host name {hostname}")
+        finally:
+            # A resolution still running finishes in the background.
+            executor.shutdown(wait=False)
+        addresses = []
+        for address_info in address_infos:
+            if address_info[4][0] not in addresses:
+                addresses.append(address_info[4][0])
+    if not addresses or not all(
+        _is_public_peer((address, port)) for address in addresses
+    ):
+        raise _non_public_address_error(hostname)
+    return addresses
+
+
+class _PublicAddressConnectionMixin:
+    """Connect only to checked public addresses.
+
+    The host name is resolved and its addresses are checked before connecting,
+    so that no connection is opened to other addresses, and the connection is
+    made to a checked address. The address actually connected to is checked
+    again. TLS still verifies the host name of the URL.
+    """
+
+    def _new_conn(self):
+        if _is_trusted_source(self.host, self.port):
+            return super()._new_conn()
+        addresses = _resolve_public_addresses(
+            self.host, self.port, FETCHER_REQUEST_TIMEOUT
+        )
+        last_error = None
+        host = self._dns_host
+        try:
+            for address in addresses:
+                self._dns_host = address
+                try:
+                    connection = super()._new_conn()
+                except (ConnectTimeoutError, NewConnectionError) as error:
+                    last_error = error
+                    continue
+                try:
+                    if not _is_public_peer(connection.getpeername()):
+                        raise _non_public_address_error(host)
+                except Exception:
+                    connection.close()
+                    raise
+                return connection
+            raise last_error
+        finally:
+            # The host name that TLS verifies and that requests carry derives
+            # from this attribute, so the address replaces it only to connect.
+            self._dns_host = host
+
+
+class _PublicHTTPConnection(_PublicAddressConnectionMixin, HTTPConnection):
+    """HTTP connection to a public address."""
+
+
+class _PublicHTTPSConnection(_PublicAddressConnectionMixin, HTTPSConnection):
+    """HTTPS connection to a public address."""
+
+
+class _PublicHTTPConnectionPool(HTTPConnectionPool):
+    """HTTP connection pool connecting to public addresses only."""
+
+    ConnectionCls = _PublicHTTPConnection
+
+
+class _PublicHTTPSConnectionPool(HTTPSConnectionPool):
+    """HTTPS connection pool connecting to public addresses only."""
+
+    ConnectionCls = _PublicHTTPSConnection
+
+
+class _PublicAddressAdapter(HTTPAdapter):
+    """Transport adapter connecting to public addresses only."""
+
+    def init_poolmanager(self, *args, **kwargs):
+        """Use connection pools that check the connected addresses."""
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _PublicHTTPConnectionPool,
+            "https": _PublicHTTPSConnectionPool,
+        }
+
+
+def _public_address_session() -> requests.Session:
+    """Return a session for fetching workflow sources from public addresses.
+
+    Proxy settings from the environment are ignored, so that the checked
+    address is the address of the workflow source. A CA bundle configured in
+    the environment is kept.
+    """
+    session = requests.Session()
+    session.trust_env = False
+    session.verify = (
+        os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or True
+    )
+    adapter = _PublicAddressAdapter()
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
+def _get_git_network_options(url: str, deadline: Optional[float] = None) -> List[str]:
+    """Return Git options fetching ``url`` only from checked public addresses.
+
+    Git resolves host names itself, so the checked addresses are pinned for
+    its connections, and redirects, proxies and protocols other than the
+    allowed URL schemes are disabled. The lookup must finish by ``deadline``.
+    """
+    options = [
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "http.proxy=",
+    ]
+    for scheme in FETCHER_ALLOWED_SCHEMES:
+        options += ["-c", f"protocol.{scheme}.allow=always"]
+    parsed_url = urlparse(url)
+    if parsed_url.scheme not in ("http", "https"):
+        return options
+    try:
+        port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+    except ValueError:
+        raise REANAFetcherError("The URL of the workflow source has an invalid port")
+    hostname = parsed_url.hostname
+    if not hostname:
+        raise REANAFetcherError("The URL of the workflow source has no host name")
+    if _is_trusted_source(hostname, parsed_url.port):
+        return options
+    if deadline is None:
+        deadline = time.monotonic() + FETCHER_REQUEST_TIMEOUT
+    addresses = _resolve_public_addresses(hostname, port, deadline - time.monotonic())
+    if _literal_address(hostname) is not None:
+        # Git does not resolve IP address literals.
+        return options
+    resolved = ",".join(
+        f"[{address}]" if ":" in address else address for address in addresses
+    )
+    return options + [
+        "-c",
+        f"http.curloptResolve={_ascii_hostname(hostname)}:{port}:{resolved}",
+    ]
 
 
 class ParsedUrl:
@@ -143,7 +393,7 @@ class WorkflowFetcherBase(ABC):
             return read_bytes
 
         try:
-            with requests.get(
+            with _public_address_session() as session, session.get(
                 url, stream=True, timeout=FETCHER_REQUEST_TIMEOUT
             ) as response:
                 response.raise_for_status()
@@ -248,15 +498,20 @@ class WorkflowFetcherGit(WorkflowFetcherBase):
 
     def fetch(self) -> None:
         """Fetch workflow specification from a Git repository."""
+        deadline = time.monotonic() + FETCHER_REQUEST_TIMEOUT
+        network_options = _get_git_network_options(
+            self._parsed_url.original_url, deadline
+        )
         clone_command = [
             "git",
+            *network_options,
             "clone",
             "--depth=1",
             "--no-single-branch",
             self._parsed_url.original_url,
             self._output_dir,
         ]
-        if not self._run_bounded_git(clone_command):
+        if not self._run_bounded_git(clone_command, deadline):
             raise REANAFetcherError(
                 "Cannot clone the given Git repository. Please check that the provided "
                 "URL is correct and that the repository is publicly accessible."
@@ -265,6 +520,7 @@ class WorkflowFetcherGit(WorkflowFetcherBase):
         if self._git_ref:
             fetch_command = [
                 "git",
+                *network_options,
                 "-C",
                 self._output_dir,
                 "fetch",
@@ -313,16 +569,33 @@ class WorkflowFetcherGit(WorkflowFetcherBase):
                 if total_size > FETCHER_MAXIMUM_EXTRACTED_SIZE:
                     raise REANAFetcherError("Remote source extracted size exceeded")
 
-    def _run_bounded_git(self, command: Sequence[str]) -> bool:
-        """Run Git while bounding its temporary clone tree."""
+    def _run_bounded_git(
+        self, command: Sequence[str], deadline: Optional[float] = None
+    ) -> bool:
+        """Run Git while bounding its temporary clone tree and its duration."""
         environment = dict(os.environ)
         environment["GIT_TERMINAL_PROMPT"] = "0"
+        # Connect directly to the checked addresses, without proxies, and
+        # without system or global Git configuration.
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_CONFIG_GLOBAL"] = os.devnull
+        for name in (
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        ):
+            environment.pop(name, None)
 
         def kill_and_reap(process) -> None:
             if process.poll() is None:
                 process.kill()
             process.wait()
 
+        if deadline is not None and time.monotonic() >= deadline:
+            raise REANAFetcherError("Remote Git clone timed out")
         try:
             process = subprocess.Popen(
                 command,
@@ -341,7 +614,8 @@ class WorkflowFetcherGit(WorkflowFetcherBase):
             return False
 
         clone_file_limit = FETCHER_MAXIMUM_FILES * 2 + 1024
-        deadline = time.monotonic() + FETCHER_REQUEST_TIMEOUT
+        if deadline is None:
+            deadline = time.monotonic() + FETCHER_REQUEST_TIMEOUT
         try:
             while process.poll() is None:
                 if self._clone_tree_exceeds_limits(clone_file_limit, strict=False):
