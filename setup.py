@@ -13,7 +13,7 @@ from __future__ import absolute_import, print_function
 import os
 import re
 
-from setuptools import find_packages, setup
+from setuptools import find_namespace_packages, setup
 
 readme = open("README.md").read()
 history = open("CHANGELOG.md").read()
@@ -69,7 +69,7 @@ install_requires = [
     "flask-talisman>=0.8.1,<2",
 ]
 
-packages = find_packages()
+packages = find_namespace_packages(include=["reana_server", "reana_server.*"])
 
 
 # Get the version string. Cannot be done with import!
@@ -88,7 +88,7 @@ setup(
     author="REANA",
     author_email="info@reana.io",
     url="https://github.com/reanahub/reana-server",
-    packages=["reana_server"],
+    packages=packages,
     zip_safe=False,
     entry_points={
         "flask.commands": [
