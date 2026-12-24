@@ -43,7 +43,7 @@ from reana_db.models import (
 )
 
 from reana_server.api_client import current_rwc_api_client
-from reana_server.auth.provision import link_user_identity
+from reana_server.auth.provision import get_user_by_email, link_user_identity
 from reana_server.auth.sessions import delete_sessions_for_subject
 from reana_server.config import ADMIN_USER_ID, REANA_HOSTNAME
 from reana_server.reana_admin.check_workflows import check_workspaces
@@ -161,16 +161,17 @@ def users_create_default(email, id_, idp_issuer, idp_subject):
 def link_user_identity_command(email, idp_issuer, idp_subject, dry_run):
     """Explicitly link one existing user during an OIDC migration."""
     try:
-        user = Session.query(User).filter_by(email=email).one_or_none()
+        user = get_user_by_email(email)
         if user is None:
             raise ValueError(f"No REANA user exists for '{email}'.")
         link_user_identity(user, idp_issuer, idp_subject)
+        user_email = user.email
         if dry_run:
             Session.rollback()
-            click.echo(f"Would link {email} to {idp_issuer} / {idp_subject}.")
+            click.echo(f"Would link {user_email} to {idp_issuer} / {idp_subject}.")
         else:
             Session.commit()
-            click.echo(f"Linked {email} to {idp_issuer} / {idp_subject}.")
+            click.echo(f"Linked {user_email} to {idp_issuer} / {idp_subject}.")
     except Exception as error:
         Session.rollback()
         raise click.ClickException(str(error)) from error

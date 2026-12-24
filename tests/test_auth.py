@@ -10,6 +10,7 @@
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -17,10 +18,13 @@ from unittest.mock import Mock, patch
 import pytest
 from authlib.jose import JsonWebKey
 from authlib.jose import jwt as jose_jwt
+from reana_db import database
 from reana_db.database import Session
 from reana_db.models import User
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+import reana_server.auth.provision as provision_module
 import reana_server.auth.tokens as tokens_module
 from reana_server.auth.sessions import decode_expired_token
 from reana_server.auth.errors import (
@@ -1031,19 +1035,218 @@ class TestJITProvisioning:
                 get_or_provision_user(claims, "token")
         assert default_user.idp_subject is None
 
-    def test_refuses_link_to_already_linked_email(
-        self, app, session, default_user, claims, userinfo
+    def test_links_existing_user_with_email_in_other_letter_case(
+        self, app, session, monkeypatch, claims, userinfo
     ):
-        default_user.idp_issuer = ISSUER
-        default_user.idp_subject = "someone-else"
+        monkeypatch.setitem(app.config["REANA_AUTH"], "email_linking_enabled", True)
+        existing = User(email="Jane.Doe@example.org")
+        session.add(existing)
         session.commit()
-        userinfo["email"] = default_user.email
         with patch(
             "reana_server.auth.provision.fetch_userinfo",
             return_value=userinfo,
         ):
-            with pytest.raises(ProvisioningError):
+            user, is_new = get_or_provision_user(claims, "token")
+        assert is_new is True
+        assert user.id_ == existing.id_
+        assert user.email == "Jane.Doe@example.org"
+        assert user.idp_subject == "subject-jit"
+        assert (
+            session.query(User).filter(User.email.ilike("jane.doe@example.org")).count()
+            == 1
+        )
+
+    def test_links_existing_user_with_exactly_the_same_email_first(
+        self, app, session, monkeypatch, claims, userinfo
+    ):
+        monkeypatch.setitem(app.config["REANA_AUTH"], "email_linking_enabled", True)
+        other = User(email="Jane.Doe@example.org")
+        exact = User(email="jane.doe@example.org")
+        session.add_all([other, exact])
+        session.commit()
+        with patch(
+            "reana_server.auth.provision.fetch_userinfo",
+            return_value=userinfo,
+        ):
+            user, _is_new = get_or_provision_user(claims, "token")
+        assert user.id_ == exact.id_
+        session.refresh(other)
+        assert other.idp_subject is None
+
+    def test_refuses_link_to_several_emails_in_other_letter_case(
+        self, app, session, monkeypatch, claims, userinfo
+    ):
+        monkeypatch.setitem(app.config["REANA_AUTH"], "email_linking_enabled", True)
+        first = User(email="Jane.Doe@example.org")
+        second = User(email="JANE.DOE@example.org")
+        session.add_all([first, second])
+        session.commit()
+        with patch(
+            "reana_server.auth.provision.fetch_userinfo",
+            return_value=userinfo,
+        ):
+            with pytest.raises(ProvisioningError, match="contact the administrators"):
                 get_or_provision_user(claims, "token")
+        session.refresh(first)
+        session.refresh(second)
+        assert first.idp_subject is None
+        assert second.idp_subject is None
+        assert (
+            session.query(User).filter(User.email.ilike("jane.doe@example.org")).count()
+            == 2
+        )
+
+    def test_refuses_new_account_for_email_in_other_letter_case(
+        self, app, session, monkeypatch, claims, userinfo
+    ):
+        monkeypatch.setitem(app.config["REANA_AUTH"], "email_linking_enabled", False)
+        existing = User(email="Jane.Doe@example.org")
+        session.add(existing)
+        session.commit()
+        with patch(
+            "reana_server.auth.provision.fetch_userinfo",
+            return_value=userinfo,
+        ):
+            with pytest.raises(ProvisioningError, match="already exists"):
+                get_or_provision_user(claims, "token")
+        session.refresh(existing)
+        assert existing.idp_subject is None
+        assert (
+            session.query(User).filter(User.email.ilike("jane.doe@example.org")).count()
+            == 1
+        )
+
+    @pytest.mark.parametrize(
+        "stored_email", ["jane.doe@example.org", "Jane.Doe@example.org"]
+    )
+    def test_refuses_link_to_already_linked_email(
+        self, app, session, monkeypatch, claims, userinfo, stored_email
+    ):
+        monkeypatch.setitem(app.config["REANA_AUTH"], "email_linking_enabled", True)
+        existing = User(
+            email=stored_email, idp_issuer=ISSUER, idp_subject="someone-else"
+        )
+        session.add(existing)
+        session.commit()
+        with patch(
+            "reana_server.auth.provision.fetch_userinfo",
+            return_value=userinfo,
+        ):
+            with pytest.raises(
+                ProvisioningError, match="already linked to a different identity"
+            ):
+                get_or_provision_user(claims, "token")
+        session.refresh(existing)
+        assert existing.idp_issuer == ISSUER
+        assert existing.idp_subject == "someone-else"
+        assert (
+            session.query(User).filter(User.email.ilike("jane.doe@example.org")).count()
+            == 1
+        )
+
+    @pytest.mark.parametrize(
+        "linked_subject", ["subject-jit", "someone-else"], ids=["reuse", "refusal"]
+    )
+    def test_releases_account_lock_after_email_lookup(
+        self, app, session, monkeypatch, claims, userinfo, linked_subject
+    ):
+        """The account lock taken by the email lookup ends with provisioning.
+
+        Simulate a concurrent first sign-in that has just linked the account,
+        either to the same identity, which is reused, or to another one,
+        which is refused. Another connection, such as the workflow controller
+        adding a workflow of this user, must then be able to lock the account.
+        """
+        monkeypatch.setitem(app.config["REANA_AUTH"], "email_linking_enabled", True)
+        existing = User(
+            email="Jane.Doe@example.org",
+            idp_issuer=ISSUER,
+            idp_subject=linked_subject,
+            last_active_on=naive_utcnow().date(),
+        )
+        session.add(existing)
+        session.commit()
+        user_id = existing.id_
+        monkeypatch.setattr(
+            provision_module, "get_user_by_idp_identity", lambda sub, iss: None
+        )
+
+        if linked_subject == "subject-jit":
+            user, is_new = get_or_provision_user(claims, "token", userinfo)
+            assert (user.id_, is_new) == (user_id, False)
+        else:
+            with pytest.raises(
+                ProvisioningError, match="already linked to a different identity"
+            ):
+                get_or_provision_user(claims, "token", userinfo)
+
+        with database.engine.connect() as connection:
+            locked = connection.execute(
+                select(User.id_)
+                .where(User.id_ == user_id)
+                .with_for_update(read=True, key_share=True, nowait=True)
+            ).scalar_one()
+        assert locked == user_id
+
+    def test_links_existing_user_to_only_one_of_concurrent_identities(
+        self, app, session, monkeypatch, userinfo
+    ):
+        """Concurrent first sign-ins of two identities link the account once.
+
+        Each sign-in waits briefly for the other one after finding the
+        account. Without a row lock, both find it unlinked and the second
+        commit replaces the first link. With the lock, the second sign-in
+        waits for the first one to commit and then sees the account linked.
+        """
+        monkeypatch.setitem(app.config["REANA_AUTH"], "email_linking_enabled", True)
+        existing = User(email="Jane.Doe@example.org")
+        session.add(existing)
+        session.commit()
+        both_found = threading.Barrier(2)
+        original_check = provision_module.email_linking_allowed
+
+        def email_linking_allowed_after_both_found(*args, **kwargs):
+            try:
+                both_found.wait(timeout=2)
+            except threading.BrokenBarrierError:
+                pass
+            return original_check(*args, **kwargs)
+
+        monkeypatch.setattr(
+            provision_module,
+            "email_linking_allowed",
+            email_linking_allowed_after_both_found,
+        )
+
+        def sign_in(subject, email):
+            claims = {"iss": ISSUER, "sub": subject, "reana_roles": ["reana:user"]}
+            with app.app_context():
+                try:
+                    get_or_provision_user(
+                        claims, "token", {**userinfo, "sub": subject, "email": email}
+                    )
+                    return subject
+                except ProvisioningError as error:
+                    return error
+                finally:
+                    Session.remove()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(
+                executor.map(
+                    sign_in,
+                    ["subject-one", "subject-two"],
+                    ["Jane.Doe@example.org", "jane.doe@example.org"],
+                )
+            )
+
+        linked = [result for result in results if isinstance(result, str)]
+        refused = [r for r in results if isinstance(r, ProvisioningError)]
+        assert len(linked) == 1
+        assert len(refused) == 1
+        assert "already linked to a different identity" in str(refused[0])
+        session.refresh(existing)
+        assert existing.idp_subject == linked[0]
 
     def test_role_gate_blocks_before_any_write(
         self, app, session, monkeypatch, claims, userinfo

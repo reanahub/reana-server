@@ -316,6 +316,77 @@ def test_link_user_identity_dry_run(app, session):
     assert user.idp_subject is None
 
 
+@pytest.mark.parametrize(
+    "emails, given_email, linked_email",
+    [
+        (["Case-User@example.org"], "case-user@example.org", "Case-User@example.org"),
+        (
+            ["Case-User@example.org", "case-user@example.org"],
+            "Case-User@example.org",
+            "Case-User@example.org",
+        ),
+        (
+            ["Case-User@example.org", "case-user@example.org"],
+            "case-user@example.org",
+            "case-user@example.org",
+        ),
+    ],
+)
+def test_link_user_identity_ignores_letter_case(
+    app, session, emails, given_email, linked_email
+):
+    """The exact email comes first, then an email in other letter case."""
+    users = [User(email=email) for email in emails]
+    session.add_all(users)
+    session.commit()
+
+    result = CliRunner().invoke(
+        reana_admin,
+        [
+            "link-user-identity",
+            "--email",
+            given_email,
+            "--idp-issuer",
+            "https://auth.example.org/realms/reana",
+            "--idp-subject",
+            "case-subject",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert f"Linked {linked_email} to" in result.output
+    for user in users:
+        session.refresh(user)
+        expected = "case-subject" if user.email == linked_email else None
+        assert user.idp_subject == expected
+
+
+def test_link_user_identity_rejects_several_emails_in_other_letter_case(app, session):
+    """No account is chosen among several that differ only in letter case."""
+    users = [User(email="Case-User@example.org"), User(email="CASE-USER@example.org")]
+    session.add_all(users)
+    session.commit()
+
+    result = CliRunner().invoke(
+        reana_admin,
+        [
+            "link-user-identity",
+            "--email",
+            "case-user@example.org",
+            "--idp-issuer",
+            "https://auth.example.org/realms/reana",
+            "--idp-subject",
+            "case-subject",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "only in letter case" in result.output
+    for user in users:
+        session.refresh(user)
+        assert user.idp_subject is None
+
+
 def test_link_user_identity_rejects_identity_conflict(app, session):
     """An identity already owned by another user cannot be reassigned."""
     issuer = "https://auth.example.org/realms/reana"

@@ -11,9 +11,9 @@
 Users are looked up by their immutable IdP identity ``(iss, sub)``. On
 first sight of an identity, the user is provisioned from the issuer's
 userinfo response: either linked one-shot to a pre-existing unlinked
-account with the same verified email (migration path), or created. The
-required REANA role is read from the validated access token and enforced
-*before* UserInfo I/O or any database write.
+account with the same verified email, ignoring letter case (migration
+path), or created. The required REANA role is read from the validated
+access token and enforced *before* UserInfo I/O or any database write.
 """
 
 import logging
@@ -176,6 +176,44 @@ def get_user_by_idp_identity(sub, iss):
     return Session.query(User).filter_by(idp_subject=sub, idp_issuer=iss).one_or_none()
 
 
+def get_user_by_email(email):
+    """Return the REANA user with the given email, ignoring letter case.
+
+    Prefer an account with exactly the same email, so that administrators can
+    always choose the right one among accounts that differ only in letter case.
+    Otherwise, return the only account whose email differs in letter case.
+
+    Lock the returned account until the end of the transaction, so that
+    concurrent first sign-ins of different identities cannot both link it.
+
+    :raises ProvisioningError: when several accounts differ only in letter case.
+    """
+    user = (
+        Session.query(User)
+        .filter_by(email=email)
+        .populate_existing()
+        .with_for_update()
+        .one_or_none()
+    )
+    if user is not None:
+        return user
+    users = (
+        Session.query(User)
+        .filter(func.lower(User.email) == func.lower(email))
+        .order_by(User.id_)
+        .limit(2)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    if len(users) > 1:
+        raise ProvisioningError(
+            f"Several accounts have emails that differ from '{email}' only in "
+            "letter case. Please contact the administrators."
+        )
+    return users[0] if users else None
+
+
 def link_user_identity(user, iss, sub):
     """Explicitly link one REANA user to one immutable OIDC identity.
 
@@ -298,7 +336,7 @@ def _get_or_provision_user(claims, token, userinfo):
     # The first login is the account's first activity.
     today = naive_utcnow().date()
     try:
-        existing = Session.query(User).filter_by(email=email).one_or_none()
+        existing = get_user_by_email(email)
         if existing is not None:
             if existing.idp_issuer == iss and existing.idp_subject == sub:
                 # A concurrent JIT request provisioned this exact identity
@@ -310,6 +348,8 @@ def _get_or_provision_user(claims, token, userinfo):
                     "Reused concurrently provisioned IdP identity for user %s.",
                     existing.id_,
                 )
+                # Release the account lock before the request goes on.
+                Session.rollback()
                 return existing, False
             if not email_linking_allowed(iss, email, userinfo):
                 # Fail closed: a REANA account already uses this email but
@@ -338,6 +378,10 @@ def _get_or_provision_user(claims, token, userinfo):
             Session.add(user)
             logging.info("Provisioned new user for email %s (JIT).", email)
         Session.commit()
+    except ProvisioningError:
+        # Release the account lock taken by the email lookup.
+        Session.rollback()
+        raise
     except IntegrityError:
         Session.rollback()
         # Any uniqueness constraint can surface first when concurrent JIT
