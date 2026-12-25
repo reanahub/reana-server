@@ -164,8 +164,9 @@ def openid_configuration():
         issuer, extended with the public client id that reana-client must
         use for the device authorization grant and, when the deployment
         configures one, the fixed loopback port that CLI clients must use
-        for the browser login callback. This lets clients discover the
-        identity provider knowing only the REANA URL.
+        for the browser login callback. When configured, also advertises
+        the audience clients must request during authentication. This lets
+        clients discover the identity provider knowing only the REANA URL.
       operationId: get_openid_configuration
       security: []
       produces:
@@ -202,6 +203,11 @@ def openid_configuration():
                   Fixed loopback port that CLI clients must use for the
                   browser login callback. Present only when configured by
                   the deployment.
+              reana_requested_audience:
+                type: string
+                description: >-
+                  Audience clients must request during authentication.
+                  Present only when configured by the REANA deployment.
         500:
           description: The identity provider integration is not correctly configured.
           schema:
@@ -242,6 +248,11 @@ def openid_configuration():
     cli_loopback_port = auth_config.get("cli_loopback_port")
     if cli_loopback_port:
         configuration["reana_cli_loopback_port"] = cli_loopback_port
+    # The requested audience is also deployment-owned, not issuer metadata.
+    configuration.pop("reana_requested_audience", None)
+    requested_audience = auth_config.get("requested_audience")
+    if requested_audience:
+        configuration["reana_requested_audience"] = requested_audience
     return jsonify(configuration), 200
 
 
@@ -254,8 +265,9 @@ def login():
       summary: Start the browser login flow.
       description: >-
         Redirects the browser to the trusted issuer's authorization
-        endpoint (authorization code flow with PKCE). On completion the
-        issuer redirects back to the OAuth callback, which establishes the
+        endpoint (authorization code flow with PKCE), including the
+        requested audience when configured by the deployment. On completion
+        the issuer redirects back to the OAuth callback, which establishes the
         cookie-based session. Returns 404 when the BFF login is disabled.
       operationId: bff_login
       security: []
@@ -314,6 +326,9 @@ def login():
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     }
+    requested_audience = auth_config.get("requested_audience")
+    if requested_audience:
+        oauth_parameters["audience"] = requested_audience
     authorization_parameters = [
         (key, value)
         for key, value in parse_qsl(authorization_parts.query, keep_blank_values=True)
@@ -386,16 +401,20 @@ def oauth_callback():  # noqa: C901
         response = redirect(_login_error_redirect(next_url, "authorization"))
         return clear_state_cookie(response, cookie_name=BFF_STATE_COOKIE)
     try:
+        token_data = {
+            "grant_type": "authorization_code",
+            "code": request.args.get("code", ""),
+            "redirect_uri": _callback_redirect_uri(),
+            "code_verifier": state_data.get("verifier", ""),
+            "client_id": auth_config["web_client_id"],
+            "client_secret": auth_config["web_client_secret"],
+        }
+        requested_audience = auth_config.get("requested_audience")
+        if requested_audience:
+            token_data["audience"] = requested_audience
         token_response = requests.post(
             get_endpoint("token_url"),
-            data={
-                "grant_type": "authorization_code",
-                "code": request.args.get("code", ""),
-                "redirect_uri": _callback_redirect_uri(),
-                "code_verifier": state_data.get("verifier", ""),
-                "client_id": auth_config["web_client_id"],
-                "client_secret": auth_config["web_client_secret"],
-            },
+            data=token_data,
             **get_issuer_request_kwargs(),
         )
         raise_for_issuer_status(token_response)

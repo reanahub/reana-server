@@ -192,6 +192,40 @@ class TestLogin:
         # discovered endpoint, avoiding ambiguous duplicate parameters.
         assert params["client_id"] == ["reana-server"]
 
+    @pytest.mark.parametrize(
+        ("requested", "endpoint_query", "expected"),
+        [
+            ("reana", "", ["reana"]),
+            ("reana", "&audience=old&audience=older", ["reana"]),
+            ("", "", None),
+            ("", "&audience=legacy", ["legacy"]),
+        ],
+    )
+    def test_redirect_uses_configured_requested_audience(
+        self, base_app, bff_config, monkeypatch, requested, endpoint_query, expected
+    ):
+        """Request the configured audience without losing endpoint parameters."""
+        auth = base_app.config["REANA_AUTH"]
+        monkeypatch.setitem(auth, "requested_audience", requested)
+        monkeypatch.setitem(
+            auth,
+            "authorization_url",
+            AUTHORIZATION_URL
+            + "?kc_idp_hint=institution&hint=one&hint=two&empty="
+            + endpoint_query,
+        )
+        with base_app.test_client() as client:
+            response = client.get("/api/login?audience=browser-choice")
+
+        assert response.status_code == 302
+        location = urlparse(response.headers["Location"])
+        assert location._replace(query="").geturl() == AUTHORIZATION_URL
+        params = parse_qs(location.query, keep_blank_values=True)
+        assert params.get("audience") == expected
+        assert params["kc_idp_hint"] == ["institution"]
+        assert params["hint"] == ["one", "two"]
+        assert params["empty"] == [""]
+
     def test_login_does_not_overwrite_gitlab_state(self, base_app, bff_config):
         """The two OAuth flows retain independent in-flight transactions."""
         with base_app.test_client() as client:
@@ -261,9 +295,28 @@ class TestCallback:
         }
         assert location.fragment == "login"
 
+    @pytest.mark.parametrize(
+        ("requested", "endpoint_query"),
+        [
+            ("reana", ""),
+            ("reana", "?audience=legacy&hint=one&hint=two&empty="),
+            ("", ""),
+            ("", "?audience=legacy&hint=one&hint=two&empty="),
+        ],
+    )
     def test_happy_path_sets_cookies_and_session(
-        self, base_app, bff_config, redis_store, signing_key
+        self,
+        base_app,
+        bff_config,
+        redis_store,
+        signing_key,
+        monkeypatch,
+        requested,
+        endpoint_query,
     ):
+        auth = base_app.config["REANA_AUTH"]
+        monkeypatch.setitem(auth, "requested_audience", requested)
+        monkeypatch.setitem(auth, "token_url", TOKEN_URL + endpoint_query)
         access_token = _make_token(signing_key)
         nonce = "callback-nonce"
         id_token = _make_token(signing_key, aud="reana-server", nonce=nonce)
@@ -294,11 +347,19 @@ class TestCallback:
                 return_value="browser-session-id",
             ):
                 response = client.get(
-                    f"/api/oauth/callback?state={state}&code=the-code"
+                    f"/api/oauth/callback?state={state}&code=the-code&audience=browser-choice"
                 )
         assert response.status_code == 302
         assert response.headers["Location"].endswith("/workflows")
-        posted = mocked_post.call_args.kwargs.get("data") or mocked_post.call_args[0][1]
+        mocked_post.assert_called_once()
+        # Keep endpoint query parameters unchanged; add the audience in the form.
+        assert mocked_post.call_args.args == (TOKEN_URL + endpoint_query,)
+        posted = mocked_post.call_args.kwargs["data"]
+        if requested:
+            assert posted["audience"] == requested
+        else:
+            assert "audience" not in posted
+        assert "params" not in mocked_post.call_args.kwargs
         assert posted["grant_type"] == "authorization_code"
         assert posted["code_verifier"] == "ver"
         cookies = response.headers.getlist("Set-Cookie")
@@ -630,6 +691,62 @@ class TestLogout:
 
 
 class TestRefreshSession:
+    @pytest.mark.parametrize(
+        ("requested", "endpoint_query"),
+        [
+            ("reana", ""),
+            ("reana", "?audience=legacy&hint=one&hint=two&empty="),
+            ("", ""),
+            ("", "?audience=legacy&hint=one&hint=two&empty="),
+        ],
+    )
+    def test_refresh_requests_configured_audience(
+        self,
+        base_app,
+        bff_config,
+        redis_store,
+        signing_key,
+        monkeypatch,
+        requested,
+        endpoint_query,
+    ):
+        """Refresh requests carry the audience in the form, not the endpoint URL."""
+        auth = base_app.config["REANA_AUTH"]
+        monkeypatch.setitem(auth, "requested_audience", requested)
+        monkeypatch.setitem(auth, "token_url", TOKEN_URL + endpoint_query)
+        sid = "audience-refresh"
+        expired = _make_token(signing_key, exp=int(time.time()) - 3600)
+        fresh = _make_token(signing_key)
+        _store_bound_session(sid, "refresh-old", "id", expired)
+        response = Mock(status_code=200)
+        response.json.return_value = {
+            "access_token": fresh,
+            "refresh_token": "refresh-rotated",
+        }
+
+        with patch.object(
+            sessions_module.requests, "post", return_value=response
+        ) as issuer_post:
+            result = _refresh_bound_session(sid, expired)
+
+        issuer_post.assert_called_once()
+        assert issuer_post.call_args.args == (TOKEN_URL + endpoint_query,)
+        expected_form = {
+            "grant_type": "refresh_token",
+            "refresh_token": "refresh-old",
+            "client_id": "reana-server",
+            "client_secret": "secret",
+        }
+        if requested:
+            expected_form["audience"] = requested
+        assert issuer_post.call_args.kwargs["data"] == expected_form
+        assert "params" not in issuer_post.call_args.kwargs
+        assert result.outcome is RefreshOutcome.SUCCESS
+        assert result.access_token == fresh
+        stored = sessions_module.get_session(sid)
+        assert stored["at"] == fresh
+        assert stored["rt"] == "refresh-rotated"
+
     def test_refresh_lock_ttl_covers_http_and_redis_timeouts(self):
         auth_config = {
             "http_timeout": 12,

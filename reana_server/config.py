@@ -710,6 +710,9 @@ REANA_AUTH = {
         )
         if value
     ],
+    # Optional single audience to request during login and token refresh.
+    # When set, must match one of the accepted access-token audiences above.
+    "requested_audience": os.getenv("REANA_AUTH_REQUESTED_AUDIENCE", ""),
     # Endpoint overrides; when empty, endpoints are resolved from the
     # issuer's /.well-known/openid-configuration document.
     "openid_config_url": os.getenv("REANA_AUTH_OPENID_CONFIG_URL", ""),
