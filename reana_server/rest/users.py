@@ -75,6 +75,7 @@ def get_you(user):
                 type: string
               full_name:
                 type: string
+                x-nullable: true
               reana_server_version:
                 type: string
               username:
@@ -220,7 +221,7 @@ def get_you(user):
                         "id": user.id_,
                         "email": user.email,
                         "reana_server_version": __version__,
-                        "full_name": user.full_name or "",
+                        "full_name": user.full_name or None,
                         "username": user.username or None,
                         "quota": _serialize_user_quota(user),
                     }

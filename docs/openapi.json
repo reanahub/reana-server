@@ -6822,7 +6822,8 @@
                   "type": "string"
                 },
                 "full_name": {
-                  "type": "string"
+                  "type": "string",
+                  "x-nullable": true
                 },
                 "id": {
                   "description": "UUID of the user.",

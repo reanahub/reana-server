@@ -37,7 +37,7 @@ def test_get_you_full_name_matches_schema(app, session, user1, auth_headers, ful
     spec_dict = json.loads(spec_path.read_text())
     schema = spec_dict["paths"]["/api/you"]["get"]["responses"]["200"]["schema"]
     validate_object(Spec.from_dict(spec_dict), schema, response.json)
-    assert response.json["full_name"] == (full_name or "")
+    assert response.json["full_name"] == (full_name or None)
     assert response.json["email"] == user1.email
 
 
