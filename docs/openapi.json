@@ -57,7 +57,7 @@
   "paths": {
     "/api/.well-known/openid-configuration": {
       "get": {
-        "description": "Relays the OIDC discovery document of the deployment's trusted issuer, extended with the public client id that reana-client must use for the device authorization grant and, when the deployment configures one, the fixed loopback port that CLI clients must use for the browser login callback. This lets clients discover the identity provider knowing only the REANA URL.",
+        "description": "Relays the OIDC discovery document of the deployment's trusted issuer, extended with the public client id that reana-client must use for the device authorization grant and, when the deployment configures one, the fixed loopback port that CLI clients must use for the browser login callback. When configured, also advertises the audience clients must request during authentication. This lets clients discover the identity provider knowing only the REANA URL.",
         "operationId": "get_openid_configuration",
         "produces": [
           "application/json"
@@ -89,6 +89,10 @@
                   "type": "integer"
                 },
                 "reana_client_id": {
+                  "type": "string"
+                },
+                "reana_requested_audience": {
+                  "description": "Audience clients must request during authentication. Present only when configured by the REANA deployment.",
                   "type": "string"
                 },
                 "token_endpoint": {
@@ -1573,7 +1577,7 @@
     },
     "/api/login": {
       "get": {
-        "description": "Redirects the browser to the trusted issuer's authorization endpoint (authorization code flow with PKCE). On completion the issuer redirects back to the OAuth callback, which establishes the cookie-based session. Returns 404 when the BFF login is disabled.",
+        "description": "Redirects the browser to the trusted issuer's authorization endpoint (authorization code flow with PKCE), including the requested audience when configured by the deployment. On completion the issuer redirects back to the OAuth callback, which establishes the cookie-based session. Returns 404 when the BFF login is disabled.",
         "operationId": "bff_login",
         "parameters": [
           {

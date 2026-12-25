@@ -328,14 +328,18 @@ def _wait_for_concurrent_refresh(
 def _request_refreshed_tokens(refresh_token, auth_config):
     """Call the issuer and return ``(outcome, token_body_or_none)``."""
     try:
+        token_data = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": auth_config["web_client_id"],
+            "client_secret": auth_config["web_client_secret"],
+        }
+        requested_audience = auth_config.get("requested_audience")
+        if requested_audience:
+            token_data["audience"] = requested_audience
         response = requests.post(
             get_endpoint("token_url"),
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": auth_config["web_client_id"],
-                "client_secret": auth_config["web_client_secret"],
-            },
+            data=token_data,
             **get_issuer_request_kwargs(),
         )
     except requests.RequestException as error:

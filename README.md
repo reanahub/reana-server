@@ -30,6 +30,27 @@ The detailed information on how to install and use REANA can be found in
 
 ## Authentication and revocation lifecycle
 
+### Requesting an audience
+
+Some identity providers issue the required access-token audience only when it is
+explicitly requested. Set `REANA_AUTH_REQUESTED_AUDIENCE` to one audience from
+the comma-separated `REANA_AUTH_AUDIENCE` list, for example:
+
+```console
+REANA_AUTH_AUDIENCE=reana-web,reana-cli
+REANA_AUTH_REQUESTED_AUDIENCE=reana-web
+```
+
+The requested value must be a single accepted audience; an invalid setting
+prevents the authentication-enabled server from starting. The server includes it
+in the browser authorization URL and in the form body of code-exchange and
+refresh requests. It also advertises it as `reana_requested_audience` through
+`/api/.well-known/openid-configuration` for compatible CLI clients.
+
+The setting is empty by default. When unset, the server adds no audience
+parameter and omits the discovery extension. Existing endpoint query parameters,
+including audience workarounds, are preserved.
+
 ### Upgrading existing user identities
 
 Accounts created before OIDC/JWT authentication have no linked identity

@@ -83,3 +83,16 @@ def test_legacy_keycloak_provider_setting_is_removed(monkeypatch):
     test_config = _load_config_module()
 
     assert not hasattr(test_config, "OAUTHCLIENT_KEYCLOAK_USER_INFO_FROM_ENDPOINT")
+
+
+@pytest.mark.parametrize("requested_audience", [None, "reana"])
+def test_requested_audience_from_environment(monkeypatch, requested_audience):
+    """Requesting an audience is optional and separate from accepted audiences."""
+    if requested_audience is None:
+        monkeypatch.delenv("REANA_AUTH_REQUESTED_AUDIENCE", raising=False)
+    else:
+        monkeypatch.setenv("REANA_AUTH_REQUESTED_AUDIENCE", requested_audience)
+
+    test_config = _load_config_module()
+
+    assert test_config.REANA_AUTH["requested_audience"] == (requested_audience or "")
