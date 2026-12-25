@@ -303,6 +303,15 @@ def validate_auth_configuration():
             raise IssuerMisconfiguredError(
                 f"OIDC {label} must be configured when an issuer is enabled."
             )
+    requested_audience = auth_config.get("requested_audience")
+    if requested_audience not in (None, "") and (
+        not isinstance(requested_audience, str)
+        or requested_audience not in auth_config["audience"]
+    ):
+        raise IssuerMisconfiguredError(
+            "OIDC requested audience must be a single string matching one of "
+            "the accepted access-token audiences."
+        )
     if auth_config.get("jwks_stale_grace", 0) < 0:
         raise IssuerMisconfiguredError(
             "OIDC JWKS stale grace must be zero or a positive number of seconds."

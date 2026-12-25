@@ -402,6 +402,38 @@ def test_factory_rejects_empty_authentication_contract_values(key, message):
         _make_app({"REANA_AUTH": auth})
 
 
+@pytest.mark.parametrize("requested", [None, "", "reana-web", "reana-cli"])
+def test_factory_accepts_requested_audience_from_accepted_list(requested):
+    """Either accepted audience can be requested, or the option can stay unset."""
+    app = _make_app(
+        {
+            "REANA_AUTH": {
+                "issuer": "https://idp.example.org/realms/reana",
+                "audience": ["reana-web", "reana-cli"],
+                "requested_audience": requested,
+            }
+        }
+    )
+    assert app.config["REANA_AUTH"]["requested_audience"] == requested
+
+
+@pytest.mark.parametrize(
+    "requested", ["other-service", "reana", "reana-web,reana-cli", ["reana-web"], True]
+)
+def test_factory_rejects_invalid_requested_audience(requested):
+    """The requested audience must be one exact accepted string, not a list."""
+    with pytest.raises(AuthError, match="requested audience"):
+        _make_app(
+            {
+                "REANA_AUTH": {
+                    "issuer": "https://idp.example.org/realms/reana",
+                    "audience": ["reana-web", "reana-cli"],
+                    "requested_audience": requested,
+                }
+            }
+        )
+
+
 @pytest.mark.parametrize(
     ("setting", "expected"),
     [
@@ -494,6 +526,43 @@ def test_openid_configuration_advertises_cli_loopback_port(
     else:
         assert response.json["reana_cli_loopback_port"] == expected
         assert isinstance(response.json["reana_cli_loopback_port"], int)
+
+
+@pytest.mark.parametrize(
+    ("configured", "issuer_value", "expected"),
+    [
+        (None, None, None),
+        ("reana", None, "reana"),
+        ("reana", "issuer-choice", "reana"),
+        ("", "issuer-choice", None),
+    ],
+)
+def test_openid_configuration_advertises_requested_audience(
+    configured, issuer_value, expected
+):
+    """Only REANA configuration determines the requested audience for clients."""
+    issuer = "https://idp.example.org/realms/reana"
+    document = {
+        "issuer": issuer,
+        "authorization_endpoint": f"{issuer}/auth",
+        "token_endpoint": f"{issuer}/token",
+    }
+    if issuer_value is not None:
+        document["reana_requested_audience"] = issuer_value
+    app = _make_app(
+        {"REANA_AUTH": {"issuer": issuer, "requested_audience": configured}}
+    )
+    with patch(
+        "reana_server.rest.auth.get_openid_configuration", return_value=document
+    ):
+        response = app.test_client().get("/api/.well-known/openid-configuration")
+    assert response.status_code == 200
+    if expected is None:
+        assert "reana_requested_audience" not in response.json
+    else:
+        assert response.json["reana_requested_audience"] == expected
+    # Extending the response must not mutate the cached issuer document.
+    assert document.get("reana_requested_audience") == issuer_value
 
 
 @pytest.mark.parametrize(
