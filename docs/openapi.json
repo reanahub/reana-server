@@ -52,7 +52,7 @@
   "info": {
     "description": "Submit workflows to be run on REANA Cloud",
     "title": "REANA Server",
-    "version": "0.95.0a10"
+    "version": "0.9.5a10"
   },
   "paths": {
     "/api/.well-known/openid-configuration": {
