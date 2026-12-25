@@ -211,30 +211,31 @@ def get_secrets(user):  # noqa
           schema:
             type: array
             items:
+              type: object
+              required:
+                - name
+                - type
               properties:
                 name:
                   type: string
                   description: Secret name
                 type:
                   type: string
-                  enum:
-                    - env
-                    - file
                   description: >-
-                    How will be the secret assigned to
-                    the jobs, either exported as an environment
-                    variable or mounted as a file.
+                    How the secret is assigned to the jobs: `env` for an
+                    environment variable, `file` for a mounted file.
+                    Clients should accept other values too.
           examples:
             application/json:
               [
                 {
                   "name": ".keytab",
-                  "value": "SGVsbG8gUkVBTkEh",
+                  "type": "file"
                 },
                 {
                   "name": "username",
-                  "value": "reanauser",
-                },
+                  "type": "env"
+                }
               ]
         401:
           description: The request is not authenticated.

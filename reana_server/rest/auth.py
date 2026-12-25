@@ -190,8 +190,6 @@ def openid_configuration():
                 type: string
               jwks_uri:
                 type: string
-              reana_client_id:
-                type: string
               reana_cli_client_id:
                 type: string
               reana_cli_loopback_port:
@@ -236,8 +234,8 @@ def openid_configuration():
     auth_config = get_auth_config()
     cli_client_id = auth_config["cli_client_id"]
     configuration["reana_cli_client_id"] = cli_client_id
-    configuration["reana_client_id"] = cli_client_id  # legacy alias
-    # REANA owns this extension field: never relay an issuer-supplied value.
+    # REANA owns these extension fields: never relay issuer-supplied values.
+    configuration.pop("reana_client_id", None)
     configuration.pop("reana_cli_loopback_port", None)
     cli_loopback_port = auth_config.get("cli_loopback_port")
     if cli_loopback_port:

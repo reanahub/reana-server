@@ -68,12 +68,18 @@ def get_you(user):
           schema:
             type: object
             properties:
+              id:
+                type: string
+                description: UUID of the user.
               email:
                 type: string
               full_name:
                 type: string
               reana_server_version:
                 type: string
+              username:
+                type: string
+                x-nullable: true
               quota:
                 type: object
                 properties:
@@ -127,6 +133,7 @@ def get_you(user):
           examples:
             application/json:
               {
+                "id": "00000000-0000-0000-0000-000000000000",
                 "email": "user@reana.info",
                 "reana_server_version": "0.8.1",
                 "full_name": "John Doe",
@@ -210,11 +217,11 @@ def get_you(user):
             return (
                 jsonify(
                     {
-                        "id_": user.id_,
+                        "id": user.id_,
                         "email": user.email,
                         "reana_server_version": __version__,
                         "full_name": user.full_name or "",
-                        "username": user.username,
+                        "username": user.username or None,
                         "quota": _serialize_user_quota(user),
                     }
                 ),

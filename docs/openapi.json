@@ -88,9 +88,6 @@
                   "minimum": 1,
                   "type": "integer"
                 },
-                "reana_client_id": {
-                  "type": "string"
-                },
                 "token_endpoint": {
                   "type": "string"
                 },
@@ -2141,11 +2138,11 @@
               "application/json": [
                 {
                   "name": ".keytab",
-                  "value": "SGVsbG8gUkVBTkEh"
+                  "type": "file"
                 },
                 {
                   "name": "username",
-                  "value": "reanauser"
+                  "type": "env"
                 }
               ]
             },
@@ -2157,14 +2154,15 @@
                     "type": "string"
                   },
                   "type": {
-                    "description": "How will be the secret assigned to the jobs, either exported as an environment variable or mounted as a file.",
-                    "enum": [
-                      "env",
-                      "file"
-                    ],
+                    "description": "How the secret is assigned to the jobs: `env` for an environment variable, `file` for a mounted file. Clients should accept other values too.",
                     "type": "string"
                   }
-                }
+                },
+                "required": [
+                  "name",
+                  "type"
+                ],
+                "type": "object"
               },
               "type": "array"
             }
@@ -6787,6 +6785,7 @@
               "application/json": {
                 "email": "user@reana.info",
                 "full_name": "John Doe",
+                "id": "00000000-0000-0000-0000-000000000000",
                 "quota": {
                   "cpu": {
                     "health": "healthy",
@@ -6823,6 +6822,10 @@
                   "type": "string"
                 },
                 "full_name": {
+                  "type": "string"
+                },
+                "id": {
+                  "description": "UUID of the user.",
                   "type": "string"
                 },
                 "quota": {
@@ -6903,6 +6906,10 @@
                 },
                 "reana_server_version": {
                   "type": "string"
+                },
+                "username": {
+                  "type": "string",
+                  "x-nullable": true
                 }
               },
               "type": "object"

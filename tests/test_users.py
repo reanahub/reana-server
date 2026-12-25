@@ -41,6 +41,28 @@ def test_get_you_full_name_matches_schema(app, session, user1, auth_headers, ful
     assert response.json["email"] == user1.email
 
 
+@pytest.mark.parametrize("username", [None, "", "jdoe"])
+def test_get_you_returns_id_and_username(app, session, user1, auth_headers, username):
+    """The user UUID comes as `id`, like in other responses."""
+    user1.username = username
+    session.commit()
+
+    with app.test_client() as client:
+        response = client.get(
+            url_for("users.get_you"),
+            headers=auth_headers(user1),
+        )
+
+    assert response.status_code == 200
+    spec_path = Path(__file__).resolve().parents[1] / "docs" / "openapi.json"
+    spec_dict = json.loads(spec_path.read_text())
+    schema = spec_dict["paths"]["/api/you"]["get"]["responses"]["200"]["schema"]
+    validate_object(Spec.from_dict(spec_dict), schema, response.json)
+    assert response.json["id"] == str(user1.id_)
+    assert "id_" not in response.json
+    assert response.json["username"] == (username or None)
+
+
 def test_get_users_shared_with_you(app, user1, auth_headers):
     """Test getting users who shared workflows with you."""
     with app.test_client() as client:

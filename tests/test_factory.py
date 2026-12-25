@@ -473,7 +473,7 @@ def test_factory_reads_cli_loopback_port_from_environment(monkeypatch):
 def test_openid_configuration_advertises_cli_loopback_port(
     configured, issuer_value, expected
 ):
-    """REANA owns the advertised CLI login callback port."""
+    """REANA owns its extension fields of the discovery document."""
     issuer = "https://idp.example.org/realms/reana"
     document = {
         "issuer": issuer,
@@ -482,6 +482,7 @@ def test_openid_configuration_advertises_cli_loopback_port(
     }
     if issuer_value is not None:
         document["reana_cli_loopback_port"] = issuer_value
+        document["reana_client_id"] = "issuer-value"
     app = _make_app({"REANA_AUTH": {"issuer": issuer, "cli_loopback_port": configured}})
     with patch(
         "reana_server.rest.auth.get_openid_configuration", return_value=document
@@ -489,6 +490,7 @@ def test_openid_configuration_advertises_cli_loopback_port(
         response = app.test_client().get("/api/.well-known/openid-configuration")
     assert response.status_code == 200
     assert response.json["reana_cli_client_id"] == "reana-cli"
+    assert "reana_client_id" not in response.json
     if expected is None:
         assert "reana_cli_loopback_port" not in response.json
     else:
