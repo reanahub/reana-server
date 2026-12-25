@@ -824,11 +824,17 @@ def get_workflows(user, **kwargs):  # noqa
                       type: string
                     size:
                       type: object
+                      description: >-
+                        Last recorded disk usage of the workspace. Both
+                        values are null when the usage is not known or was
+                        not requested.
                       properties:
                         raw:
                           type: integer
+                          x-nullable: true
                         human_readable:
                           type: string
+                          x-nullable: true
                     user:
                       type: string
                     launcher_url:

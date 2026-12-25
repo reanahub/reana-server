@@ -3117,12 +3117,15 @@
                         "type": "array"
                       },
                       "size": {
+                        "description": "Last recorded disk usage of the workspace. Both values are null when the usage is not known or was not requested.",
                         "properties": {
                           "human_readable": {
-                            "type": "string"
+                            "type": "string",
+                            "x-nullable": true
                           },
                           "raw": {
-                            "type": "integer"
+                            "type": "integer",
+                            "x-nullable": true
                           }
                         },
                         "type": "object"
