@@ -13,7 +13,7 @@ import logging
 import os
 import re
 from datetime import timedelta
-from typing import Optional
+from typing import Optional, Tuple
 from urllib.parse import quote as _urlquote
 
 from distutils.util import strtobool
@@ -433,6 +433,20 @@ def _get_int_env_variable(env_variable: str, default: int) -> int:
         return default
 
 
+def _get_optional_int_env_variable(
+    env_variable: str, unset_values: Tuple[str, ...] = ("",)
+) -> Optional[int]:
+    """Return an integer environment variable value, or None when it is not set."""
+    env_value = os.getenv(env_variable)
+    if env_value is None or env_value in unset_values:
+        return None
+    try:
+        return int(env_value)
+    except ValueError:
+        logging.warning("Invalid %s=%r; ignoring it.", env_variable, env_value)
+        return None
+
+
 PRUNE_DISK_USAGE_TIMEOUT = _get_int_env_variable("REANA_PRUNE_DISK_USAGE_TIMEOUT", 10)
 """Time limit (seconds) for measuring a workspace after pruning it.
 
@@ -599,16 +613,13 @@ DEFAULT_WORKSPACE_RETENTION_RULE = "**/*"
 
 # Interactive sessions configuration
 # ==================
-_reana_interactive_session_max_inactivity_period_env = os.getenv(
-    "REANA_INTERACTIVE_SESSION_MAX_INACTIVITY_PERIOD", "forever"
+REANA_INTERACTIVE_SESSION_MAX_INACTIVITY_PERIOD = _get_optional_int_env_variable(
+    "REANA_INTERACTIVE_SESSION_MAX_INACTIVITY_PERIOD", unset_values=("", "forever")
 )
-if _reana_interactive_session_max_inactivity_period_env == "forever":
-    REANA_INTERACTIVE_SESSION_MAX_INACTIVITY_PERIOD: Optional[str] = None
-else:
-    REANA_INTERACTIVE_SESSION_MAX_INACTIVITY_PERIOD: Optional[str] = (
-        _reana_interactive_session_max_inactivity_period_env
-    )
-"""Maximum allowed period (in days) for interactive session inactivity before automatic closure."""
+"""Maximum allowed period (in days) for interactive session inactivity before automatic closure.
+
+The value "forever" means that sessions are never closed, and it is represented by None.
+"""
 
 REANA_INTERACTIVE_SESSIONS_ENVIRONMENTS = json.loads(
     os.getenv("REANA_INTERACTIVE_SESSIONS_ENVIRONMENTS", "{}")
@@ -635,14 +646,16 @@ REANA_VETTED_CONTAINER_IMAGES = json.loads(
 
 # Kubernetes jobs timeout
 # ==================
-REANA_KUBERNETES_JOBS_TIMEOUT_LIMIT = os.getenv("REANA_KUBERNETES_JOBS_TIMEOUT_LIMIT")
+REANA_KUBERNETES_JOBS_TIMEOUT_LIMIT = _get_optional_int_env_variable(
+    "REANA_KUBERNETES_JOBS_TIMEOUT_LIMIT"
+)
 """Default timeout for user's jobs in seconds. Exceeding this time will terminate the job.
 
 Please see the following URL for more details
 https://kubernetes.io/docs/concepts/workloads/controllers/job/#job-termination-and-cleanup.
 """
 
-REANA_KUBERNETES_JOBS_MAX_USER_TIMEOUT_LIMIT = os.getenv(
+REANA_KUBERNETES_JOBS_MAX_USER_TIMEOUT_LIMIT = _get_optional_int_env_variable(
     "REANA_KUBERNETES_JOBS_MAX_USER_TIMEOUT_LIMIT"
 )
 """Maximum custom timeout in seconds that users can assign to their jobs.

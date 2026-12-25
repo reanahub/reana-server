@@ -2388,6 +2388,74 @@ def test_info_surfaces_kubernetes_min_user_uid(app, user0, auth_headers):
     )
 
 
+def _info_response_schema():
+    """Return the OpenAPI schema of the 200 reply of ``GET /api/info``."""
+    from bravado_core.spec import Spec
+
+    with open(
+        os.path.join(os.path.dirname(__file__), "..", "docs", "openapi.json")
+    ) as f:
+        spec = Spec.from_dict(json.load(f), config={"validate_responses": True})
+    return (
+        spec,
+        spec.spec_dict["paths"]["/api/info"]["get"]["responses"]["200"]["schema"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("dask_enabled", "gitlab_host"), [(True, "gitlab.example.org"), (False, "")]
+)
+def test_info_returns_json_types(app, user0, auth_headers, dask_enabled, gitlab_host):
+    """Test /info returns booleans and integers, and null for unset numbers."""
+    from bravado_core.validate import validate_object
+
+    with app.test_client() as client, patch.multiple(
+        "reana_server.rest.info",
+        DASK_ENABLED=dask_enabled,
+        DASK_AUTOSCALER_ENABLED=False,
+        REANA_DASK_CLUSTER_DEFAULT_NUMBER_OF_WORKERS=2,
+        REANA_DASK_CLUSTER_MAX_NUMBER_OF_WORKERS=20,
+        REANA_DASK_CLUSTER_DEFAULT_SINGLE_WORKER_THREADS=4,
+        REANA_DASK_CLUSTER_MAX_SINGLE_WORKER_THREADS=8,
+        REANA_KUBERNETES_JOBS_TIMEOUT_LIMIT=604800,
+        REANA_KUBERNETES_JOBS_MAX_USER_TIMEOUT_LIMIT=None,
+        WORKSPACE_RETENTION_PERIOD=None,
+        REANA_INTERACTIVE_SESSION_MAX_INACTIVITY_PERIOD=7,
+        REANA_INTERACTIVE_SESSIONS_ENVIRONMENTS_CUSTOM_ALLOWED=True,
+        REANA_INTERACTIVE_SESSIONS_ENVIRONMENTS={"jupyter": {"recommended": []}},
+        REANA_GITLAB_HOST=gitlab_host,
+    ):
+        res = client.get(url_for("info.info"), headers=auth_headers(user0))
+
+    assert res.status_code == 200
+    values = {key: item["value"] for key, item in res.json.items()}
+    expected = {
+        "dask_enabled": dask_enabled,
+        "interactive_sessions_custom_image_allowed": True,
+        "default_kubernetes_jobs_timeout": 604800,
+        "maximum_kubernetes_jobs_timeout": None,
+        "maximum_workspace_retention_period": None,
+        "maximum_interactive_session_inactivity_period": 7,
+        "gitlab_host": gitlab_host or None,
+    }
+    dask_expected = {
+        "dask_autoscaler_enabled": False,
+        "dask_cluster_default_number_of_workers": 2,
+        "dask_cluster_max_number_of_workers": 20,
+        "dask_cluster_default_single_worker_threads": 4,
+        "dask_cluster_max_single_worker_threads": 8,
+    }
+    if dask_enabled:
+        expected.update(dask_expected)
+    else:
+        assert not dask_expected.keys() & values.keys()
+    for key, value in expected.items():
+        assert values[key] == value, key
+        assert type(values[key]) is type(value), key
+    spec, schema = _info_response_schema()
+    validate_object(spec, schema, res.json)
+
+
 def test_patch_quota_rejects_invalid_json_body(app):
     """Test PATCH /api/quota returns a JSON 400 for invalid JSON bodies."""
     with app.test_client() as client:

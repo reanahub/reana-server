@@ -795,11 +795,11 @@
                 },
                 "dask_autoscaler_enabled": {
                   "title": "Dask autoscaler enabled in the cluster",
-                  "value": "False"
+                  "value": true
                 },
                 "dask_cluster_default_number_of_workers": {
                   "title": "The number of Dask workers created by default",
-                  "value": "2Gi"
+                  "value": 2
                 },
                 "dask_cluster_default_single_worker_memory": {
                   "title": "The amount of memory used by default by a single Dask worker",
@@ -807,7 +807,7 @@
                 },
                 "dask_cluster_default_single_worker_threads": {
                   "title": "The number of threads used by default by a single Dask worker",
-                  "value": "4"
+                  "value": 4
                 },
                 "dask_cluster_max_memory_limit": {
                   "title": "The maximum memory limit for Dask clusters created by users",
@@ -815,7 +815,7 @@
                 },
                 "dask_cluster_max_number_of_workers": {
                   "title": "The maximum number of workers that users can ask for the single Dask cluster",
-                  "value": "20"
+                  "value": 20
                 },
                 "dask_cluster_max_single_worker_memory": {
                   "title": "The maximum amount of memory that users can ask for the single Dask worker",
@@ -823,15 +823,31 @@
                 },
                 "dask_cluster_max_single_worker_threads": {
                   "title": "The maximum number of threads that users can ask for the single Dask worker",
-                  "value": "8"
+                  "value": 8
                 },
                 "dask_enabled": {
                   "title": "Dask workflows allowed in the cluster",
-                  "value": "False"
+                  "value": true
+                },
+                "default_kubernetes_cpu_limit": {
+                  "title": "Default CPU limit for Kubernetes jobs",
+                  "value": "2"
+                },
+                "default_kubernetes_cpu_request": {
+                  "title": "Default CPU request for Kubernetes jobs",
+                  "value": "1"
                 },
                 "default_kubernetes_jobs_timeout": {
                   "title": "Default timeout for Kubernetes jobs",
-                  "value": "604800"
+                  "value": 604800
+                },
+                "default_kubernetes_memory_limit": {
+                  "title": "Default memory limit for Kubernetes jobs",
+                  "value": "3Gi"
+                },
+                "default_kubernetes_memory_request": {
+                  "title": "Default memory request for Kubernetes jobs",
+                  "value": "1Gi"
                 },
                 "default_workspace": {
                   "title": "Default workspace",
@@ -849,16 +865,8 @@
                   ]
                 },
                 "interactive_sessions_custom_image_allowed": {
-                  "title": "Whether users are allowed to spawn custom interactive session images",
-                  "value": "False"
-                },
-                "kubernetes_cpu_limit": {
-                  "title": "Default CPU limit for Kubernetes jobs",
-                  "value": "2"
-                },
-                "kubernetes_cpu_request": {
-                  "title": "Default CPU request for Kubernetes jobs",
-                  "value": "1"
+                  "title": "Users can set custom interactive session images",
+                  "value": false
                 },
                 "kubernetes_max_cpu_limit": {
                   "title": "Maximum allowed CPU limit for Kubernetes jobs",
@@ -876,25 +884,21 @@
                   "title": "Maximum allowed memory request for Kubernetes jobs",
                   "value": "5Gi"
                 },
-                "kubernetes_memory_limit": {
-                  "title": "Default memory limit for Kubernetes jobs",
-                  "value": "3Gi"
-                },
-                "kubernetes_memory_request": {
-                  "title": "Default memory request for Kubernetes jobs",
-                  "value": "1Gi"
-                },
                 "kubernetes_min_user_uid": {
                   "title": "Minimum allowed user runtime container UID for Kubernetes jobs",
                   "value": 100
                 },
+                "maximum_interactive_session_inactivity_period": {
+                  "title": "Maximum inactivity period in days before automatic closure of interactive sessions",
+                  "value": null
+                },
                 "maximum_kubernetes_jobs_timeout": {
                   "title": "Maximum timeout for Kubernetes jobs",
-                  "value": "1209600"
+                  "value": 1209600
                 },
                 "maximum_workspace_retention_period": {
                   "title": "Maximum retention period in days for workspace files",
-                  "value": "3650"
+                  "value": 3650
                 },
                 "snakemake_engine_version": {
                   "title": "Snakemake engine version",
@@ -983,7 +987,7 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string"
+                      "type": "boolean"
                     }
                   },
                   "type": "object"
@@ -994,7 +998,7 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string"
+                      "type": "integer"
                     }
                   },
                   "type": "object"
@@ -1016,7 +1020,7 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string"
+                      "type": "integer"
                     }
                   },
                   "type": "object"
@@ -1038,7 +1042,7 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string"
+                      "type": "integer"
                     }
                   },
                   "type": "object"
@@ -1060,7 +1064,7 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string"
+                      "type": "integer"
                     }
                   },
                   "type": "object"
@@ -1071,7 +1075,7 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string"
+                      "type": "boolean"
                     }
                   },
                   "type": "object"
@@ -1106,7 +1110,8 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string"
+                      "type": "integer",
+                      "x-nullable": true
                     }
                   },
                   "type": "object"
@@ -1152,7 +1157,8 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string"
+                      "type": "string",
+                      "x-nullable": true
                     }
                   },
                   "type": "object"
@@ -1177,7 +1183,7 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string"
+                      "type": "boolean"
                     }
                   },
                   "type": "object"
@@ -1247,7 +1253,7 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string",
+                      "type": "integer",
                       "x-nullable": true
                     }
                   },
@@ -1259,7 +1265,8 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string"
+                      "type": "integer",
+                      "x-nullable": true
                     }
                   },
                   "type": "object"
@@ -1270,7 +1277,7 @@
                       "type": "string"
                     },
                     "value": {
-                      "type": "string",
+                      "type": "integer",
                       "x-nullable": true
                     }
                   },

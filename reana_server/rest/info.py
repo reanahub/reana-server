@@ -84,7 +84,8 @@ def info(user, **kwargs):  # noqa
                   title:
                     type: string
                   value:
-                    type: string
+                    type: integer
+                    x-nullable: true
                 type: object
               default_kubernetes_cpu_request:
                 properties:
@@ -162,7 +163,7 @@ def info(user, **kwargs):  # noqa
                   title:
                     type: string
                   value:
-                    type: string
+                    type: integer
                     x-nullable: true
                 type: object
               interactive_session_recommended_jupyter_images:
@@ -179,14 +180,15 @@ def info(user, **kwargs):  # noqa
                   title:
                     type: string
                   value:
-                    type: string
+                    type: boolean
                 type: object
               maximum_kubernetes_jobs_timeout:
                 properties:
                   title:
                     type: string
                   value:
-                    type: string
+                    type: integer
+                    x-nullable: true
                 type: object
               kubernetes_min_user_uid:
                 properties:
@@ -200,7 +202,7 @@ def info(user, **kwargs):  # noqa
                   title:
                     type: string
                   value:
-                    type: string
+                    type: integer
                     x-nullable: true
                 type: object
               workspaces_available:
@@ -284,14 +286,14 @@ def info(user, **kwargs):  # noqa
                   title:
                     type: string
                   value:
-                    type: string
+                    type: boolean
                 type: object
               dask_autoscaler_enabled:
                 properties:
                   title:
                     type: string
                   value:
-                    type: string
+                    type: boolean
                 type: object
               dask_cluster_max_memory_limit:
                 properties:
@@ -305,7 +307,7 @@ def info(user, **kwargs):  # noqa
                   title:
                     type: string
                   value:
-                    type: string
+                    type: integer
                 type: object
               dask_cluster_default_single_worker_memory:
                 properties:
@@ -319,7 +321,7 @@ def info(user, **kwargs):  # noqa
                   title:
                     type: string
                   value:
-                    type: string
+                    type: integer
                 type: object
               dask_cluster_max_single_worker_memory:
                 properties:
@@ -333,14 +335,14 @@ def info(user, **kwargs):  # noqa
                   title:
                     type: string
                   value:
-                    type: string
+                    type: integer
                 type: object
               dask_cluster_max_single_worker_threads:
                 properties:
                   title:
                     type: string
                   value:
-                    type: string
+                    type: integer
                 type: object
               gitlab_host:
                 properties:
@@ -348,6 +350,7 @@ def info(user, **kwargs):  # noqa
                     type: string
                   value:
                     type: string
+                    x-nullable: true
                 type: object
             type: object
           examples:
@@ -369,19 +372,19 @@ def info(user, **kwargs):  # noqa
                         "slurmcern"
                     ]
                 },
-                "kubernetes_cpu_request": {
+                "default_kubernetes_cpu_request": {
                     "title": "Default CPU request for Kubernetes jobs",
                     "value": "1"
                 },
-                "kubernetes_cpu_limit": {
+                "default_kubernetes_cpu_limit": {
                     "title": "Default CPU limit for Kubernetes jobs",
                     "value": "2"
                 },
-                "kubernetes_memory_request": {
+                "default_kubernetes_memory_request": {
                     "title": "Default memory request for Kubernetes jobs",
                     "value": "1Gi"
                 },
-                "kubernetes_memory_limit": {
+                "default_kubernetes_memory_limit": {
                     "title": "Default memory limit for Kubernetes jobs",
                     "value": "3Gi"
                 },
@@ -403,15 +406,19 @@ def info(user, **kwargs):  # noqa
                 },
                 "maximum_workspace_retention_period": {
                     "title": "Maximum retention period in days for workspace files",
-                    "value": "3650"
+                    "value": 3650
                 },
                 "default_kubernetes_jobs_timeout": {
                     "title": "Default timeout for Kubernetes jobs",
-                    "value": "604800"
+                    "value": 604800
                 },
                 "maximum_kubernetes_jobs_timeout": {
                     "title": "Maximum timeout for Kubernetes jobs",
-                    "value": "1209600"
+                    "value": 1209600
+                },
+                "maximum_interactive_session_inactivity_period": {
+                    "title": "Maximum inactivity period in days before automatic closure of interactive sessions",
+                    "value": null
                 },
                 "kubernetes_min_user_uid": {
                     "title": "Minimum allowed user runtime container UID for Kubernetes jobs",
@@ -425,8 +432,8 @@ def info(user, **kwargs):  # noqa
                   ]
                 },
                 "interactive_sessions_custom_image_allowed": {
-                    "title": "Whether users are allowed to spawn custom interactive session images",
-                    "value": "False"
+                    "title": "Users can set custom interactive session images",
+                    "value": false
                 },
                 "vetted_container_images_enabled": {
                     "title": "Vetted container images required for user workflows",
@@ -471,11 +478,11 @@ def info(user, **kwargs):  # noqa
                 },
                 "dask_enabled": {
                     "title": "Dask workflows allowed in the cluster",
-                    "value": "False"
+                    "value": true
                 },
                 "dask_autoscaler_enabled": {
                     "title": "Dask autoscaler enabled in the cluster",
-                    "value": "False"
+                    "value": true
                 },
                 "dask_cluster_max_memory_limit": {
                     "title": "The maximum memory limit for Dask clusters created by users",
@@ -483,7 +490,7 @@ def info(user, **kwargs):  # noqa
                 },
                 "dask_cluster_default_number_of_workers": {
                     "title": "The number of Dask workers created by default",
-                    "value": "2Gi"
+                    "value": 2
                 },
                 "dask_cluster_default_single_worker_memory": {
                     "title": "The amount of memory used by default by a single Dask worker",
@@ -491,7 +498,7 @@ def info(user, **kwargs):  # noqa
                 },
                 "dask_cluster_default_single_worker_threads": {
                     "title": "The number of threads used by default by a single Dask worker",
-                    "value": "4"
+                    "value": 4
                 },
                 "dask_cluster_max_single_worker_memory": {
                     "title": "The maximum amount of memory that users can ask for the single Dask worker",
@@ -499,11 +506,11 @@ def info(user, **kwargs):  # noqa
                 },
                 "dask_cluster_max_number_of_workers": {
                     "title": "The maximum number of workers that users can ask for the single Dask cluster",
-                    "value": "20"
+                    "value": 20
                 },
                 "dask_cluster_max_single_worker_threads": {
                     "title": "The maximum number of threads that users can ask for the single Dask worker",
-                    "value": "8"
+                    "value": 8
                 },
                 "gitlab_host": {
                     "title": "GitLab host",
@@ -645,7 +652,7 @@ def info(user, **kwargs):  # noqa
             ),
             gitlab_host=dict(
                 title="GitLab host",
-                value=REANA_GITLAB_HOST,
+                value=REANA_GITLAB_HOST or None,
             ),
         )
 
@@ -705,7 +712,7 @@ class StringInfoValue(Schema):
 
 
 class BooleanInfoValue(Schema):
-    """Schema for a value represented by a string."""
+    """Schema for a value represented by a boolean."""
 
     title = fields.String()
     value = fields.Boolean(allow_none=False)
@@ -716,6 +723,13 @@ class StringNullableInfoValue(Schema):
 
     title = fields.String()
     value = fields.String(allow_none=True)
+
+
+class IntegerNullableInfoValue(Schema):
+    """Schema for a value represented by a nullable integer."""
+
+    title = fields.String()
+    value = fields.Integer(allow_none=True)
 
 
 class IntegerInfoValue(Schema):
@@ -739,16 +753,15 @@ class InfoSchema(Schema):
     kubernetes_max_cpu_limit = fields.Nested(StringNullableInfoValue)
     kubernetes_max_memory_request = fields.Nested(StringNullableInfoValue)
     kubernetes_max_memory_limit = fields.Nested(StringNullableInfoValue)
-    maximum_workspace_retention_period = fields.Nested(StringNullableInfoValue)
-    default_kubernetes_jobs_timeout = fields.Nested(StringInfoValue)
-    maximum_kubernetes_jobs_timeout = fields.Nested(StringInfoValue)
+    maximum_workspace_retention_period = fields.Nested(IntegerNullableInfoValue)
+    default_kubernetes_jobs_timeout = fields.Nested(IntegerNullableInfoValue)
+    maximum_kubernetes_jobs_timeout = fields.Nested(IntegerNullableInfoValue)
     kubernetes_min_user_uid = fields.Nested(IntegerInfoValue)
     maximum_interactive_session_inactivity_period = fields.Nested(
-        StringNullableInfoValue
+        IntegerNullableInfoValue
     )
-    kubernetes_max_memory_limit = fields.Nested(StringInfoValue)
     interactive_session_recommended_jupyter_images = fields.Nested(ListStringInfoValue)
-    interactive_sessions_custom_image_allowed = fields.Nested(StringInfoValue)
+    interactive_sessions_custom_image_allowed = fields.Nested(BooleanInfoValue)
     vetted_container_images_enabled = fields.Nested(BooleanInfoValue)
     vetted_container_images_allowlist = fields.Nested(ListStringInfoValue)
     supported_workflow_engines = fields.Nested(ListStringInfoValue)
@@ -758,15 +771,16 @@ class InfoSchema(Schema):
     yadage_engine_adage_version = fields.Nested(StringInfoValue)
     yadage_engine_packtivity_version = fields.Nested(StringInfoValue)
     snakemake_engine_version = fields.Nested(StringInfoValue)
-    dask_enabled = fields.Nested(StringInfoValue)
-    gitlab_host = fields.Nested(StringInfoValue)
+    dask_enabled = fields.Nested(BooleanInfoValue)
+    gitlab_host = fields.Nested(StringNullableInfoValue)
 
-    if DASK_ENABLED:
-        dask_autoscaler_enabled = fields.Nested(StringInfoValue)
-        dask_cluster_default_number_of_workers = fields.Nested(StringInfoValue)
-        dask_cluster_max_memory_limit = fields.Nested(StringInfoValue)
-        dask_cluster_default_single_worker_memory = fields.Nested(StringInfoValue)
-        dask_cluster_max_single_worker_memory = fields.Nested(StringInfoValue)
-        dask_cluster_max_number_of_workers = fields.Nested(StringInfoValue)
-        dask_cluster_default_single_worker_threads = fields.Nested(StringInfoValue)
-        dask_cluster_max_single_worker_threads = fields.Nested(StringInfoValue)
+    # The view adds the Dask fields only when Dask is enabled, and dump()
+    # omits the fields that are missing from its input.
+    dask_autoscaler_enabled = fields.Nested(BooleanInfoValue)
+    dask_cluster_default_number_of_workers = fields.Nested(IntegerInfoValue)
+    dask_cluster_max_memory_limit = fields.Nested(StringInfoValue)
+    dask_cluster_default_single_worker_memory = fields.Nested(StringInfoValue)
+    dask_cluster_max_single_worker_memory = fields.Nested(StringInfoValue)
+    dask_cluster_max_number_of_workers = fields.Nested(IntegerInfoValue)
+    dask_cluster_default_single_worker_threads = fields.Nested(IntegerInfoValue)
+    dask_cluster_max_single_worker_threads = fields.Nested(IntegerInfoValue)

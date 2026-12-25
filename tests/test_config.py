@@ -15,7 +15,7 @@ import logging
 import pytest
 
 import reana_server.config as config
-from reana_server.config import _get_int_env_variable
+from reana_server.config import _get_int_env_variable, _get_optional_int_env_variable
 
 
 def _load_config_module():
@@ -52,6 +52,37 @@ def test_get_int_env_variable(monkeypatch, caplog, env_value, expected):
         assert f"Invalid {env_variable}" in caplog.text
     else:
         assert f"Invalid {env_variable}" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected", "warned"),
+    [
+        (None, None, False),
+        ("", None, False),
+        ("forever", None, False),
+        ("not-an-integer", None, True),
+        ("0", 0, False),
+        ("604800", 604800, False),
+    ],
+)
+def test_get_optional_int_env_variable(
+    monkeypatch, caplog, env_value, expected, warned
+):
+    """Test optional integer environment variables, unset meaning None."""
+    env_variable = "REANA_TEST_OPTIONAL_INT_ENV_VARIABLE"
+    if env_value is None:
+        monkeypatch.delenv(env_variable, raising=False)
+    else:
+        monkeypatch.setenv(env_variable, env_value)
+
+    with caplog.at_level(logging.WARNING):
+        value = _get_optional_int_env_variable(
+            env_variable, unset_values=("", "forever")
+        )
+
+    assert value == expected
+    assert type(value) is type(expected)
+    assert (f"Invalid {env_variable}" in caplog.text) is warned
 
 
 def test_legacy_keycloak_provider_setting_is_removed(monkeypatch):
