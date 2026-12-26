@@ -4785,7 +4785,7 @@
         "consumes": [
           "multipart/form-data"
         ],
-        "description": "Atomically validates and applies one raw replacement REANA specification. Workflow source files are reused from the existing workspace.",
+        "description": "Atomically validates and applies one raw replacement REANA specification. Workflow source files are reused from the existing workspace. A stopped workflow can restart only if both specifications use Snakemake.",
         "operationId": "restart_workflow",
         "parameters": [
           {
@@ -5537,7 +5537,7 @@
                   "type": "object"
                 },
                 "restart": {
-                  "description": "Optional. If true, restart the given workflow.",
+                  "description": "Optional. If true, restart a finished or failed workflow. Snakemake workflows can also restart after being stopped.",
                   "type": "boolean"
                 }
               },
@@ -5962,7 +5962,7 @@
                   "type": "object"
                 },
                 "restart": {
-                  "description": "Optional. If true, restart the given workflow. Only allowed when status is `start`.",
+                  "description": "Optional. If true, restart the given workflow. Only allowed when status is `start`. Only Snakemake workflows can restart after being stopped.",
                   "type": "boolean"
                 },
                 "workspace": {
