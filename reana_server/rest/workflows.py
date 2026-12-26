@@ -2539,8 +2539,15 @@ def _submit_workflow_locked(workflow, user, **parameters):  # noqa: C901
     try:
         validation_warnings = []
         if restart:
-            if workflow.status not in [RunStatus.finished, RunStatus.failed]:
-                message = "Only finished or failed workflows can be restarted."
+            restartable = [RunStatus.finished, RunStatus.failed]
+            if workflow.type_ == "snakemake":
+                restartable.append(RunStatus.stopped)
+            if workflow.status not in restartable:
+                message = (
+                    "Only finished, failed or stopped Snakemake workflows can be restarted."
+                    if workflow.type_ == "snakemake"
+                    else "Only finished or failed workflows can be restarted."
+                )
                 logging.info("Workflow restart conflict: %s", message)
                 return {"message": message}, 409
             if workflow.workspace_has_pending_retention_rules():
@@ -2577,6 +2584,12 @@ def _submit_workflow_locked(workflow, user, **parameters):  # noqa: C901
                 if not isinstance(restart_definition, dict):
                     raise REANAValidationError("workflow must be a mapping.")
                 restart_type = restart_definition.get("type")
+                if workflow.status == RunStatus.stopped and restart_type != "snakemake":
+                    message = (
+                        "A stopped Snakemake workflow must restart with Snakemake."
+                    )
+                    logging.info("Workflow restart conflict: %s", message)
+                    return {"message": message}, 409
                 if not replacement_specification_path:
                     _check_plain_restart_reference(workflow, restart_definition)
                 _enforce_restart_spec_constraints(
@@ -2854,6 +2867,7 @@ def restart_workflow(workflow_id_or_name, user):
       description: >-
         Atomically validates and applies one raw replacement REANA specification.
         Workflow source files are reused from the existing workspace.
+        A stopped workflow can restart only if both specifications use Snakemake.
       operationId: restart_workflow
       consumes:
         - multipart/form-data
@@ -3052,7 +3066,9 @@ def start_workflow(workflow_id_or_name, user, **parameters):  # noqa
                   the workflow specification.
                 type: object
               restart:
-                description: Optional. If true, restart the given workflow.
+                description: >-
+                  Optional. If true, restart a finished or failed workflow.
+                  Snakemake workflows can also restart after being stopped.
                 type: boolean
       responses:
         200:
@@ -3260,7 +3276,8 @@ def set_workflow_status(workflow_id_or_name, user, status, **parameters):  # noq
               restart:
                 description: >-
                   Optional. If true, restart the given workflow. Only allowed
-                  when status is `start`.
+                  when status is `start`. Only Snakemake workflows can restart
+                  after being stopped.
                 type: boolean
               all_runs:
                 description: >-

@@ -110,6 +110,46 @@ def post_restart(app, user, auth_headers, workflow, **parameters):
         )
 
 
+@pytest.mark.parametrize("replacement_engine", [None, "snakemake", "cwl"])
+def test_restart_stopped_snakemake_workflow(
+    app, session, user0, auth_headers, restart_workspace, replacement_engine
+):
+    """A stopped Snakemake run can reuse its workspace only with Snakemake."""
+    workflow, directory, publish = restart_workspace
+    replacement = None
+    if replacement_engine:
+        replacement = yaml.safe_dump(write_sources(directory, replacement_engine))
+    workflow.reana_specification = write_sources(directory, "snakemake")
+    workflow.type_ = "snakemake"
+    workflow.status = RunStatus.stopped
+    session.commit()
+    original = (directory / "reana.yaml").read_bytes()
+
+    if replacement:
+        with app.test_client() as client:
+            response = client.post(
+                url_for(
+                    "workflows.restart_workflow", workflow_id_or_name=str(workflow.id_)
+                ),
+                headers=auth_headers(user0),
+                data={"replacement": (BytesIO(replacement.encode()), "reana.yaml")},
+            )
+    else:
+        response = post_restart(app, user0, auth_headers, workflow)
+
+    assert workflow.status == RunStatus.stopped
+    if replacement_engine == "cwl":
+        assert response.status_code == 409, response.json
+        publish.assert_not_called()
+        assert (directory / "reana.yaml").read_bytes() == original
+    else:
+        assert response.status_code == 200, response.json
+        cloned = publish.call_args.args[0]
+        assert cloned.id_ != workflow.id_
+        assert cloned.type_ == "snakemake"
+        assert cloned.workspace_path == workflow.workspace_path
+
+
 @pytest.mark.parametrize(
     "engine,legacy",
     [
