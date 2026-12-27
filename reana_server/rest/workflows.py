@@ -3184,6 +3184,15 @@ def start_workflow(workflow_id_or_name, user, **parameters):  # noqa
     return jsonify(response), status_code
 
 
+class _JSONBoolean(fields.Boolean):
+    """Boolean field that accepts only the JSON values ``true`` and ``false``."""
+
+    def _deserialize(self, value, attr, data, **kwargs):
+        if not isinstance(value, bool):
+            raise self.make_error("invalid", input=value)
+        return value
+
+
 @blueprint.route("/workflows/<workflow_id_or_name>/status", methods=["PUT"])
 @signin_required()
 @use_kwargs(
@@ -3356,9 +3365,10 @@ def set_workflow_status(workflow_id_or_name, user, status):  # noqa
     if status not in ("stop", "deleted"):
         return jsonify({"message": "Status must be `stop` or `deleted`."}), 400
     # Validate the body only now, so that a start request with former start
-    # options gets the guidance above.
+    # options gets the guidance above. The body is forwarded as it is, so the
+    # options must be JSON booleans: "false" would otherwise count as true.
     parser.parse(
-        {"all_runs": fields.Boolean(), "workspace": fields.Boolean()},
+        {"all_runs": _JSONBoolean(), "workspace": _JSONBoolean()},
         request,
         location="json",
     )

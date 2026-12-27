@@ -2828,6 +2828,62 @@ def test_set_workflow_status_rejects_unknown_body_fields(app, user0, auth_header
     rwc_mock.api.set_workflow_status.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"all_runs": "false"},
+        {"all_runs": 0},
+        {"workspace": 1},
+        {"workspace": "true"},
+        {"all_runs": None},
+    ],
+)
+def test_set_workflow_status_deleted_requires_json_booleans(
+    app, user0, auth_headers, body
+):
+    """Deletion options are JSON booleans, checked before any workspace lock."""
+    from reana_server.rest import workflows
+
+    rwc_mock = Mock()
+    with app.test_client() as client, patch.object(
+        workflows, "current_rwc_api_client", rwc_mock
+    ), patch.object(workflows, "_deletion_workspace_paths") as deletion_paths:
+        res = client.put(
+            url_for("workflows.set_workflow_status", workflow_id_or_name="1"),
+            headers=auth_headers(user0),
+            query_string={"status": "deleted"},
+            json=body,
+        )
+    (field,) = body
+    assert res.status_code == 400
+    assert res.json["message"].startswith(f"Field '{field}': ")
+    deletion_paths.assert_not_called()
+    rwc_mock.api.set_workflow_status.assert_not_called()
+
+
+def test_set_workflow_status_deleted_forwards_json_booleans(app, user0, auth_headers):
+    """Valid deletion options reach the workflow controller unchanged."""
+    from reana_server.rest import workflows
+
+    rwc_mock = Mock()
+    rwc_mock.api.set_workflow_status.return_value.result.return_value = (
+        {"message": "Workflow successfully deleted."},
+        Mock(status_code=200),
+    )
+    with app.test_client() as client, patch.object(
+        workflows, "current_rwc_api_client", rwc_mock
+    ), patch.object(workflows, "_deletion_workspace_paths", return_value=[]):
+        res = client.put(
+            url_for("workflows.set_workflow_status", workflow_id_or_name="1"),
+            headers=auth_headers(user0),
+            query_string={"status": "deleted"},
+            json={"all_runs": False, "workspace": True},
+        )
+    assert res.status_code == 200
+    kwargs = rwc_mock.api.set_workflow_status.call_args.kwargs
+    assert kwargs["parameters"] == {"all_runs": False, "workspace": True}
+
+
 def test_submission_boundary_enforces_quota(user0):
     """Every start surface enforces quota at the shared boundary."""
     from reana_server.rest.workflows import _submit_workflow
