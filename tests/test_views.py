@@ -4645,7 +4645,7 @@ def test_get_workflow_diff_relays_structured_reply(
     reply = {
         "reana_specification": {
             "inputs": [
-                "@@ -1 +1 @@\n",
+                "@@ -1 +1 @@",
                 "-{'parameters': {'nevents': 100000}}",
                 "+{'parameters': {'nevents': 200000}}",
             ],

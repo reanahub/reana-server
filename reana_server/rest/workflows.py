@@ -4249,7 +4249,9 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b, user):  # no
           type: string
         - name: brief
           in: query
-          description: Optional flag. If set, file contents are examined.
+          description: >-
+            Optional flag. If set, only say which workspace files differ,
+            without their line differences.
           required: false
           type: boolean
           default: false
@@ -4302,7 +4304,7 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b, user):  # no
               {
                 "reana_specification": {
                   "inputs": [
-                    "@@ -1 +1 @@\n",
+                    "@@ -1 +1 @@",
                     "-{'parameters': {'nevents': 100000}}",
                     "+{'parameters': {'nevents': 200000}}"
                   ],

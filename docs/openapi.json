@@ -3747,7 +3747,7 @@
           },
           {
             "default": false,
-            "description": "Optional flag. If set, file contents are examined.",
+            "description": "Optional flag. If set, only say which workspace files differ, without their line differences.",
             "in": "query",
             "name": "brief",
             "required": false,
@@ -3772,7 +3772,7 @@
               "application/json": {
                 "reana_specification": {
                   "inputs": [
-                    "@@ -1 +1 @@\n",
+                    "@@ -1 +1 @@",
                     "-{'parameters': {'nevents': 100000}}",
                     "+{'parameters': {'nevents': 200000}}"
                   ],
