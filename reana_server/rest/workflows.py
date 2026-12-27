@@ -1738,8 +1738,8 @@ def get_workflow_logs(workflow_id_or_name, user, **kwargs):  # noqa
     get:
       summary: Get workflow logs of a workflow.
       description: >-
-        This resource reports the status of a workflow.
-        Resource is expecting a workflow UUID.
+        This resource returns the logs of a workflow, its jobs and its
+        services. Resource is expecting a workflow UUID or name.
       operationId: get_workflow_logs
       produces:
         - application/json
@@ -1772,29 +1772,172 @@ def get_workflow_logs(workflow_id_or_name, user, **kwargs):  # noqa
       responses:
         200:
           description: >-
-            Request succeeded. Info about a workflow, including the status is
-            returned.
+            Request succeeded. The logs of the workflow, its jobs and its
+            services are returned. Only the jobs are paginated.
           schema:
             type: object
+            required:
+              - workflow_id
+              - workflow_name
+              - user
+              - live_logs_enabled
+              - logs
+              - page
+              - size
+              - total
+              - has_next
+              - has_prev
             properties:
               workflow_id:
                 type: string
               workflow_name:
                 type: string
-              logs:
-                type: string
               user:
                 type: string
               live_logs_enabled:
                 type: boolean
+              page:
+                type: integer
+                description: Page of jobs returned, 1 when not paginated.
+              size:
+                type: integer
+                x-nullable: true
+                description: >-
+                  Number of jobs per page, or null when not paginated.
+              total:
+                type: integer
+                description: >-
+                  Number of jobs matching the request, before pagination.
+              has_next:
+                type: boolean
+              has_prev:
+                type: boolean
+              logs:
+                type: object
+                required:
+                  - workflow_logs
+                  - job_logs
+                  - service_logs
+                  - engine_specific
+                properties:
+                  workflow_logs:
+                    type: string
+                    x-nullable: true
+                    description: >-
+                      Logs of the workflow engine, or null when filtering by
+                      steps.
+                  job_logs:
+                    type: array
+                    description: >-
+                      Jobs ordered by creation time, with the job UUID
+                      breaking ties.
+                    items:
+                      type: object
+                      required:
+                        - id
+                        - job_name
+                        - status
+                        - compute_backend
+                        - backend_job_id
+                        - docker_img
+                        - cmd
+                        - logs
+                        - started_at
+                        - finished_at
+                      properties:
+                        id:
+                          type: string
+                          description: Job UUID.
+                        job_name:
+                          type: string
+                          x-nullable: true
+                        status:
+                          type: string
+                        compute_backend:
+                          type: string
+                          x-nullable: true
+                        backend_job_id:
+                          type: string
+                          x-nullable: true
+                        docker_img:
+                          type: string
+                          x-nullable: true
+                        cmd:
+                          type: string
+                          x-nullable: true
+                        logs:
+                          type: string
+                          x-nullable: true
+                          description: >-
+                            Job logs, or null when no logs were recorded.
+                        started_at:
+                          type: string
+                          x-nullable: true
+                        finished_at:
+                          type: string
+                          x-nullable: true
+                  service_logs:
+                    type: object
+                    description: >-
+                      Logs of the services of the workflow, keyed by service
+                      name, scheduler logs first.
+                    additionalProperties:
+                      type: array
+                      items:
+                        type: object
+                        required:
+                          - component
+                          - pod
+                          - pod_uid
+                          - content
+                        properties:
+                          component:
+                            type: string
+                            x-nullable: true
+                          pod:
+                            type: string
+                            x-nullable: true
+                          pod_uid:
+                            type: string
+                            x-nullable: true
+                          content:
+                            type: string
+                  engine_specific:
+                    type: object
+                    x-nullable: true
+                    description: >-
+                      Information specific to the workflow engine, or null.
           examples:
             application/json:
               {
                 "workflow_id": "256b25f4-4cfb-4684-b7a8-73872ef455a1",
                 "workflow_name": "mytest.1",
-                "logs": "<Workflow engine log output>",
                 "user": "00000000-0000-0000-0000-000000000000",
-                "live_logs_enabled": true
+                "live_logs_enabled": false,
+                "page": 1,
+                "size": null,
+                "total": 1,
+                "has_next": false,
+                "has_prev": false,
+                "logs": {
+                  "workflow_logs": "Workflow engine output.",
+                  "job_logs": [
+                    {
+                      "id": "3c1d7e2a-5b8f-4a6e-9d0c-1f2e3a4b5c6d",
+                      "job_name": "gendata",
+                      "status": "finished",
+                      "compute_backend": "Kubernetes",
+                      "backend_job_id": "reana-run-job-3c1d7e2a",
+                      "docker_img": "docker.io/reanahub/reana-env-root6:6.18.04",
+                      "cmd": "mkdir -p results && root -b -q gendata.C",
+                      "logs": "Job output.",
+                      "started_at": "2026-12-01T13:11:12",
+                      "finished_at": "2026-12-01T13:12:40"
+                    }
+                  ],
+                  "service_logs": {},
+                  "engine_specific": null
+                }
               }
         400:
           description: >-

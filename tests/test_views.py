@@ -27,6 +27,8 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
+import requests
+from bravado.requests_client import RequestsClient
 from flask import Flask, url_for
 from mock import Mock, patch
 from werkzeug.test import EnvironBuilder
@@ -35,6 +37,7 @@ from reana_commons.config import (
     WORKFLOW_RUNTIME_USER_GID,
     WORKFLOW_RUNTIME_USER_UID,
 )
+from reana_commons.api_client import BaseAPIClient
 from reana_commons.testing import make_mock_api_client
 from reana_commons.errors import REANAMissingWorkspaceError
 
@@ -2565,6 +2568,102 @@ def test_get_workflow_logs(app, user0, auth_headers):
                 data=json.dumps(None),
             )
             assert res.status_code == 200
+
+
+STRUCTURED_LOGS_REPLY = {
+    "workflow_id": "256b25f4-4cfb-4684-b7a8-73872ef455a1",
+    "workflow_name": "mytest.1",
+    "user": "00000000-0000-0000-0000-000000000000",
+    "live_logs_enabled": False,
+    "page": 1,
+    "size": None,
+    "total": 2,
+    "has_next": False,
+    "has_prev": False,
+    "logs": {
+        "workflow_logs": "",
+        "job_logs": [
+            {
+                "id": "3c1d7e2a-5b8f-4a6e-9d0c-1f2e3a4b5c6d",
+                "job_name": "gendata",
+                "status": "finished",
+                "compute_backend": "Kubernetes",
+                "backend_job_id": "reana-run-job-3c1d7e2a",
+                "docker_img": "docker.io/library/python:3.12",
+                "cmd": "python gendata.py",
+                "logs": "",
+                "started_at": "2026-12-01T13:11:12",
+                "finished_at": "2026-12-01T13:12:40Z",
+                "added_by_a_newer_controller": 12345678901234567890,
+            },
+            {
+                "id": "4d2e8f3b-6c9a-4b7f-8e1d-2a3b4c5d6e7f",
+                "job_name": None,
+                "status": "created",
+                "compute_backend": None,
+                "backend_job_id": None,
+                "docker_img": None,
+                "cmd": None,
+                "logs": None,
+                "started_at": None,
+                "finished_at": None,
+            },
+        ],
+        "service_logs": {
+            "dask-service-1": [
+                {
+                    "component": "scheduler",
+                    "pod": None,
+                    "pod_uid": None,
+                    "content": "scheduler output",
+                }
+            ]
+        },
+        "engine_specific": {"dag": {"edges": [], "nodes": []}},
+    },
+}
+
+
+class _ControllerReply(requests.adapters.BaseAdapter):
+    """Answer every request with a fixed JSON reply of the controller."""
+
+    def __init__(self, reply):
+        super().__init__()
+        self.reply = reply
+
+    def send(self, request, **kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["Content-Type"] = "application/json"
+        response._content = json.dumps(self.reply).encode()
+        response.request = request
+        response.url = request.url
+        return response
+
+    def close(self):
+        pass
+
+
+def test_get_workflow_logs_relays_structured_logs(app, user0, auth_headers):
+    """The bundled controller specification relays the logs unchanged."""
+    http_client = RequestsClient()
+    http_client.session.mount(
+        "http://mock-reana.invalid", _ControllerReply(STRUCTURED_LOGS_REPLY)
+    )
+    rwc_api_client = BaseAPIClient(
+        "reana-workflow-controller",
+        http_client=http_client,
+        server_url="http://mock-reana.invalid",
+    )._client
+    with app.test_client() as client, patch(
+        "reana_server.rest.workflows.current_rwc_api_client", rwc_api_client
+    ):
+        res = client.get(
+            url_for("workflows.get_workflow_logs", workflow_id_or_name="mytest.1"),
+            headers=auth_headers(user0),
+        )
+    assert res.status_code == 200
+    assert res.get_json() == STRUCTURED_LOGS_REPLY
 
 
 def test_get_workflow_disk_usage_hides_htcondor_transfer_paths(

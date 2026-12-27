@@ -4257,7 +4257,7 @@
     },
     "/api/workflows/{workflow_id_or_name}/logs": {
       "get": {
-        "description": "This resource reports the status of a workflow. Resource is expecting a workflow UUID.",
+        "description": "This resource returns the logs of a workflow, its jobs and its services. Resource is expecting a workflow UUID or name.",
         "operationId": "get_workflow_logs",
         "parameters": [
           {
@@ -4301,11 +4301,34 @@
         ],
         "responses": {
           "200": {
-            "description": "Request succeeded. Info about a workflow, including the status is returned.",
+            "description": "Request succeeded. The logs of the workflow, its jobs and its services are returned. Only the jobs are paginated.",
             "examples": {
               "application/json": {
-                "live_logs_enabled": true,
-                "logs": "<Workflow engine log output>",
+                "has_next": false,
+                "has_prev": false,
+                "live_logs_enabled": false,
+                "logs": {
+                  "engine_specific": null,
+                  "job_logs": [
+                    {
+                      "backend_job_id": "reana-run-job-3c1d7e2a",
+                      "cmd": "mkdir -p results && root -b -q gendata.C",
+                      "compute_backend": "Kubernetes",
+                      "docker_img": "docker.io/reanahub/reana-env-root6:6.18.04",
+                      "finished_at": "2026-12-01T13:12:40",
+                      "id": "3c1d7e2a-5b8f-4a6e-9d0c-1f2e3a4b5c6d",
+                      "job_name": "gendata",
+                      "logs": "Job output.",
+                      "started_at": "2026-12-01T13:11:12",
+                      "status": "finished"
+                    }
+                  ],
+                  "service_logs": {},
+                  "workflow_logs": "Workflow engine output."
+                },
+                "page": 1,
+                "size": null,
+                "total": 1,
                 "user": "00000000-0000-0000-0000-000000000000",
                 "workflow_id": "256b25f4-4cfb-4684-b7a8-73872ef455a1",
                 "workflow_name": "mytest.1"
@@ -4313,11 +4336,142 @@
             },
             "schema": {
               "properties": {
+                "has_next": {
+                  "type": "boolean"
+                },
+                "has_prev": {
+                  "type": "boolean"
+                },
                 "live_logs_enabled": {
                   "type": "boolean"
                 },
                 "logs": {
-                  "type": "string"
+                  "properties": {
+                    "engine_specific": {
+                      "description": "Information specific to the workflow engine, or null.",
+                      "type": "object",
+                      "x-nullable": true
+                    },
+                    "job_logs": {
+                      "description": "Jobs ordered by creation time, with the job UUID breaking ties.",
+                      "items": {
+                        "properties": {
+                          "backend_job_id": {
+                            "type": "string",
+                            "x-nullable": true
+                          },
+                          "cmd": {
+                            "type": "string",
+                            "x-nullable": true
+                          },
+                          "compute_backend": {
+                            "type": "string",
+                            "x-nullable": true
+                          },
+                          "docker_img": {
+                            "type": "string",
+                            "x-nullable": true
+                          },
+                          "finished_at": {
+                            "type": "string",
+                            "x-nullable": true
+                          },
+                          "id": {
+                            "description": "Job UUID.",
+                            "type": "string"
+                          },
+                          "job_name": {
+                            "type": "string",
+                            "x-nullable": true
+                          },
+                          "logs": {
+                            "description": "Job logs, or null when no logs were recorded.",
+                            "type": "string",
+                            "x-nullable": true
+                          },
+                          "started_at": {
+                            "type": "string",
+                            "x-nullable": true
+                          },
+                          "status": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "job_name",
+                          "status",
+                          "compute_backend",
+                          "backend_job_id",
+                          "docker_img",
+                          "cmd",
+                          "logs",
+                          "started_at",
+                          "finished_at"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "service_logs": {
+                      "additionalProperties": {
+                        "items": {
+                          "properties": {
+                            "component": {
+                              "type": "string",
+                              "x-nullable": true
+                            },
+                            "content": {
+                              "type": "string"
+                            },
+                            "pod": {
+                              "type": "string",
+                              "x-nullable": true
+                            },
+                            "pod_uid": {
+                              "type": "string",
+                              "x-nullable": true
+                            }
+                          },
+                          "required": [
+                            "component",
+                            "pod",
+                            "pod_uid",
+                            "content"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "description": "Logs of the services of the workflow, keyed by service name, scheduler logs first.",
+                      "type": "object"
+                    },
+                    "workflow_logs": {
+                      "description": "Logs of the workflow engine, or null when filtering by steps.",
+                      "type": "string",
+                      "x-nullable": true
+                    }
+                  },
+                  "required": [
+                    "workflow_logs",
+                    "job_logs",
+                    "service_logs",
+                    "engine_specific"
+                  ],
+                  "type": "object"
+                },
+                "page": {
+                  "description": "Page of jobs returned, 1 when not paginated.",
+                  "type": "integer"
+                },
+                "size": {
+                  "description": "Number of jobs per page, or null when not paginated.",
+                  "type": "integer",
+                  "x-nullable": true
+                },
+                "total": {
+                  "description": "Number of jobs matching the request, before pagination.",
+                  "type": "integer"
                 },
                 "user": {
                   "type": "string"
@@ -4329,6 +4483,18 @@
                   "type": "string"
                 }
               },
+              "required": [
+                "workflow_id",
+                "workflow_name",
+                "user",
+                "live_logs_enabled",
+                "logs",
+                "page",
+                "size",
+                "total",
+                "has_next",
+                "has_prev"
+              ],
               "type": "object"
             }
           },
