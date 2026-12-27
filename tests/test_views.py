@@ -4592,14 +4592,8 @@ def test_invalid_arguments_return_400_with_message(
     assert res.json == {"message": message}
 
 
-@pytest.mark.parametrize(
-    "query, expected_context_lines",
-    [({}, "5"), ({"context_lines": "2"}, "2")],
-)
-def test_get_workflow_diff_forwards_context_lines(
-    app, user0, auth_headers, query, expected_context_lines
-):
-    """The diff request passes the controller's request validation."""
+def _get_workflow_diff(app, user0, auth_headers, query):
+    """Request a diff through a real controller client; return both."""
     from reana_commons.api_client import BaseAPIClient
 
     http_client = Mock()
@@ -4624,6 +4618,41 @@ def test_get_workflow_diff_forwards_context_lines(
             headers=auth_headers(user0),
             query_string=query,
         )
+    return res, http_client
+
+
+@pytest.mark.parametrize(
+    "query, expected_context_lines",
+    [({}, "5"), ({"context_lines": "2"}, "2")],
+)
+def test_get_workflow_diff_forwards_context_lines(
+    app, user0, auth_headers, query, expected_context_lines
+):
+    """The diff request passes the controller's request validation."""
+    res, http_client = _get_workflow_diff(app, user0, auth_headers, query)
     assert res.status_code == 200
     request_params = http_client.request.call_args.args[0]
     assert request_params["params"]["context_lines"] == expected_context_lines
+
+
+@pytest.mark.parametrize(
+    "brief, expected",
+    [(None, "false"), ("true", "true"), ("TRUE", "true"), ("False", "false")],
+)
+def test_get_workflow_diff_forwards_brief(app, user0, auth_headers, brief, expected):
+    """``brief`` accepts ``true`` and ``false`` in any letter case."""
+    query = {} if brief is None else {"brief": brief}
+    res, http_client = _get_workflow_diff(app, user0, auth_headers, query)
+    assert res.status_code == 200
+    request_params = http_client.request.call_args.args[0]
+    # bravado sends boolean query parameters as "true" and "false".
+    assert request_params["params"]["brief"] == expected
+
+
+@pytest.mark.parametrize("brief", ["0", "1", "null", "yes", ""])
+def test_get_workflow_diff_rejects_invalid_brief(app, user0, auth_headers, brief):
+    """Other ``brief`` values answer 400 without calling the controller."""
+    res, http_client = _get_workflow_diff(app, user0, auth_headers, {"brief": brief})
+    assert res.status_code == 400
+    assert res.json == {"message": "Field 'brief': Not a valid boolean."}
+    http_client.request.assert_not_called()

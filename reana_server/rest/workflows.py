@@ -4341,7 +4341,10 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b, user):  # no
               }
     """
     try:
-        brief = json.loads(request.args.get("brief", "false").lower())
+        brief_value = request.args.get("brief", "false").lower()
+        if brief_value not in ("true", "false"):
+            return jsonify({"message": "Field 'brief': Not a valid boolean."}), 400
+        brief = brief_value == "true"
         context_lines = request.args.get("context_lines", "5")
         if not workflow_id_or_name_a or not workflow_id_or_name_b:
             raise ValueError("Workflow id or name is not supplied")
@@ -4358,9 +4361,6 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b, user):  # no
     except HTTPError as e:
         logging.error(traceback.format_exc())
         return jsonify(e.response.json()), e.response.status_code
-    except json.JSONDecodeError:
-        logging.error(traceback.format_exc())
-        return jsonify({"message": "Your request contains not valid JSON."}), 400
     except ValueError as e:
         logging.error(traceback.format_exc())
         return jsonify({"message": str(e)}), 403
