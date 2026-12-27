@@ -4263,21 +4263,40 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b, user):  # no
       responses:
         200:
           description: >-
-            Request succeeded. Info about a workflow, including the status is
+            Request succeeded. The differences between the two workflows are
             returned.
           schema:
             type: object
+            required: [reana_specification, workspace_listing]
             properties:
               reana_specification:
-                type: string
+                type: object
+                description: >-
+                  Differences for each section of the REANA specification,
+                  as lines of a unified diff. A section without differences
+                  has an empty list.
+                additionalProperties:
+                  type: array
+                  items:
+                    type: string
               workspace_listing:
                 type: string
+                description: >-
+                  Differences between the two workspaces, as the text of a
+                  recursive diff. Empty when there are no differences.
           examples:
             application/json:
               {
-                "reana_specification":
-                ["- nevents: 100000\n+ nevents: 200000"],
-                "workspace_listing": {"Only in workspace a: code"}
+                "reana_specification": {
+                  "inputs": [
+                    "@@ -1 +1 @@\n",
+                    "-{'parameters': {'nevents': 100000}}",
+                    "+{'parameters': {'nevents': 200000}}"
+                  ],
+                  "outputs": [],
+                  "workflow": []
+                },
+                "workspace_listing": "Only in myanalysis.1: code\n"
               }
         400:
           description: >-

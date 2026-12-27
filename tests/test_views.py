@@ -4592,13 +4592,13 @@ def test_invalid_arguments_return_400_with_message(
     assert res.json == {"message": message}
 
 
-def _get_workflow_diff(app, user0, auth_headers, query):
+def _get_workflow_diff(app, user0, auth_headers, query, reply=None):
     """Request a diff through a real controller client; return both."""
     from reana_commons.api_client import BaseAPIClient
 
     http_client = Mock()
     http_client.request.return_value.result.return_value = (
-        {"reana_specification": "", "workspace_listing": ""},
+        reply or {"reana_specification": {}, "workspace_listing": ""},
         Mock(status_code=200),
     )
     rwc_client = BaseAPIClient(
@@ -4619,6 +4619,24 @@ def _get_workflow_diff(app, user0, auth_headers, query):
             query_string=query,
         )
     return res, http_client
+
+
+def test_get_workflow_diff_relays_structured_reply(app, user0, auth_headers):
+    """The diff reply reaches the client as JSON, unchanged."""
+    reply = {
+        "reana_specification": {
+            "inputs": [
+                "@@ -1 +1 @@\n",
+                "-{'parameters': {'nevents': 100000}}",
+                "+{'parameters': {'nevents': 200000}}",
+            ],
+            "workflow": [],
+        },
+        "workspace_listing": "Only in myanalysis.1: code\n",
+    }
+    res, _ = _get_workflow_diff(app, user0, auth_headers, {}, reply=reply)
+    assert res.status_code == 200
+    assert res.json == reply
 
 
 @pytest.mark.parametrize(
