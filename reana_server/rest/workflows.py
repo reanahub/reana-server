@@ -3276,8 +3276,7 @@ def set_workflow_status(workflow_id_or_name, user, status, **parameters):  # noq
               restart:
                 description: >-
                   Optional. If true, restart the given workflow. Only allowed
-                  when status is `start`. Only Snakemake workflows can restart
-                  after being stopped.
+                  when status is `start`.
                 type: boolean
               all_runs:
                 description: >-

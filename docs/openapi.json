@@ -5962,7 +5962,7 @@
                   "type": "object"
                 },
                 "restart": {
-                  "description": "Optional. If true, restart the given workflow. Only allowed when status is `start`. Only Snakemake workflows can restart after being stopped.",
+                  "description": "Optional. If true, restart the given workflow. Only allowed when status is `start`.",
                   "type": "boolean"
                 },
                 "workspace": {
