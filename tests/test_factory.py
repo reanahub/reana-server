@@ -941,8 +941,8 @@ def test_default_slow_limit_allows_running_workflows_in_a_row():
     assert statuses == [401, 401, 401, 401]
 
 
-def test_workflow_starts_share_one_rate_limit_counter():
-    """Both ways to start a workflow stay limited by one slow-limit slot."""
+def test_workflow_starts_have_one_rate_limit_counter():
+    """Only the start endpoint counts against the slow start limit."""
     statuses = _post_slow_requests(
         [
             ("POST", "/api/workflows/my-analysis/start"),
@@ -951,7 +951,7 @@ def test_workflow_starts_share_one_rate_limit_counter():
         ]
     )
 
-    assert statuses == [401, 429, 429]
+    assert statuses == [401, 401, 429]
 
 
 def test_validation_job_endpoints_keep_one_shared_rate_limit_counter():
@@ -965,6 +965,13 @@ def test_validation_job_endpoints_keep_one_shared_rate_limit_counter():
     )
 
     assert statuses == [401, 429, 429]
+
+
+def test_rate_limited_endpoints_exist(app):
+    """Every endpoint with its own rate limit is a registered endpoint."""
+    import reana_server.config as server_config
+
+    assert set(server_config.RATELIMIT_PER_ENDPOINT) <= set(app.view_functions)
 
 
 def test_rate_limit_counters_use_shared_redis_by_default():

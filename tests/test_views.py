@@ -310,7 +310,7 @@ def test_create_workflow(
             )
             assert res.status_code == 401
 
-            # remote repository given as spec, not implemented
+            # a leftover ``spec`` parameter is ignored like any unknown one
             res = client.post(
                 url_for("workflows.create_workflow"),
                 headers=auth_headers(user0),
@@ -318,7 +318,8 @@ def test_create_workflow(
                     "spec": "not_implemented",
                 },
             )
-            assert res.status_code == 501
+            assert res.status_code == 400
+            assert "bundle" in res.json["message"]
 
             # no specification bundle provided
             res = client.post(
@@ -1179,12 +1180,7 @@ def test_validation_and_start_endpoints_use_slow_rate_limit(app):
             assert _set_rate_limit() == REANA_RATELIMIT_SLOW
 
     status_url = url_for("workflows.set_workflow_status", workflow_id_or_name="test")
-    with app.test_request_context(
-        status_url, method="PUT", query_string={"status": "start"}
-    ):
-        assert _set_rate_limit() == REANA_RATELIMIT_SLOW
-
-    for status in ("stop", "deleted"):
+    for status in ("start", "stop", "deleted"):
         with app.test_request_context(
             status_url, method="PUT", query_string={"status": status}
         ):
@@ -2759,43 +2755,76 @@ def test_set_workflow_status(app, user0, auth_headers):
             assert res.status_code == 200
 
 
-def test_set_workflow_status_start_uses_submission_boundary(app, user0, auth_headers):
-    """Legacy ``status=start`` uses the same serialized submission boundary."""
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        {},
+        {"input_parameters": {"number": 42}},
+        {"operational_options": {"TARGET": "gendata"}},
+        {"restart": False},
+    ],
+)
+def test_set_workflow_status_start_points_to_start_endpoint(
+    app, user0, auth_headers, body
+):
+    """``status=start`` answers 400 and points to the start endpoint."""
     rwc_mock = Mock()
-    submission_response = {
-        "message": "Workflow submitted.",
-        "workflow_id": "1",
-        "workflow_name": "test",
-        "status": "queued",
-        "run_number": 1,
-        "user": str(user0.id_),
-        "validation_warnings": [{"code": "tag_latest", "message": "latest"}],
-    }
+    headers = auth_headers(user0)
+    data = None
+    if body is not None:
+        headers = {**headers, "Content-Type": "application/json"}
+        data = json.dumps(body)
     with app.test_client() as client:
         with patch(
             "reana_server.rest.workflows.current_rwc_api_client", rwc_mock
-        ), patch(
-            "reana_server.rest.workflows._submit_workflow",
-            return_value=(submission_response, 200),
-        ) as submit_workflow:
+        ), patch("reana_server.rest.workflows._submit_workflow") as submit_workflow:
+            res = client.put(
+                url_for("workflows.set_workflow_status", workflow_id_or_name="1"),
+                headers=headers,
+                query_string={"status": "start"},
+                data=data,
+            )
+    assert res.status_code == 400
+    assert res.json == {
+        "message": "To start a workflow, use POST "
+        "/api/workflows/<workflow_id_or_name>/start."
+    }
+    submit_workflow.assert_not_called()
+    rwc_mock.api.set_workflow_status.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["resume", "STOP", ""])
+def test_set_workflow_status_rejects_unsupported_status(
+    app, user0, auth_headers, status
+):
+    """Statuses other than ``stop`` and ``deleted`` answer 400."""
+    rwc_mock = Mock()
+    with app.test_client() as client:
+        with patch("reana_server.rest.workflows.current_rwc_api_client", rwc_mock):
+            res = client.put(
+                url_for("workflows.set_workflow_status", workflow_id_or_name="1"),
+                headers=auth_headers(user0),
+                query_string={"status": status},
+            )
+    assert res.status_code == 400
+    assert res.json == {"message": "Status must be `stop` or `deleted`."}
+    rwc_mock.api.set_workflow_status.assert_not_called()
+
+
+def test_set_workflow_status_rejects_unknown_body_fields(app, user0, auth_headers):
+    """Supported status changes still validate their body."""
+    rwc_mock = Mock()
+    with app.test_client() as client:
+        with patch("reana_server.rest.workflows.current_rwc_api_client", rwc_mock):
             res = client.put(
                 url_for("workflows.set_workflow_status", workflow_id_or_name="1"),
                 headers={**auth_headers(user0), "Content-Type": "application/json"},
-                query_string={
-                    "status": "start",
-                },
+                query_string={"status": "stop"},
                 data=json.dumps({"input_parameters": {"number": 42}}),
             )
-    assert res.status_code == 200
-    assert "run_number" not in res.json
-    assert res.json["validation_warnings"] == [
-        {"code": "tag_latest", "message": "latest"}
-    ]
-    submit_workflow.assert_called_once()
-    args, kwargs = submit_workflow.call_args
-    assert args[0] == "1"
-    assert args[1].id_ == user0.id_
-    assert kwargs == {"input_parameters": {"number": 42}}
+    assert res.status_code == 400
+    assert res.json == {"message": "Field 'input_parameters': Unknown field."}
     rwc_mock.api.set_workflow_status.assert_not_called()
 
 

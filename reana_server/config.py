@@ -507,7 +507,6 @@ RATELIMIT_PER_ENDPOINT = {
     # A restart re-loads and re-validates the workspace, which can spawn a
     # sandboxed validation Job for non-serial specs, so throttle it like start.
     "workflows.restart_workflow": REANA_RATELIMIT_SLOW,
-    "users.request_token": REANA_RATELIMIT_SLOWEST,
 }
 
 

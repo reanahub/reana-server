@@ -3413,9 +3413,6 @@
               "type": "object"
             }
           },
-          "501": {
-            "description": "Request failed. Not implemented."
-          },
           "503": {
             "description": "The identity provider, the authentication session store, the workspace mutation lock or the workflow controller is temporarily unavailable.",
             "schema": {
@@ -5918,7 +5915,7 @@
         "consumes": [
           "application/json"
         ],
-        "description": "This resource reports the status of a workflow. Resource is expecting a workflow UUID.",
+        "description": "This resource stops or deletes a workflow.",
         "operationId": "set_workflow_status",
         "parameters": [
           {
@@ -5929,9 +5926,8 @@
             "type": "string"
           },
           {
-            "description": "Required. New workflow status. The `start` value is retained for compatibility; new clients should use POST /api/workflows/<workflow_id_or_name>/start.",
+            "description": "Required. New workflow status. To start a workflow, use POST /api/workflows/<workflow_id_or_name>/start.",
             "enum": [
-              "start",
               "stop",
               "deleted"
             ],
@@ -5951,18 +5947,6 @@
                   "description": "Optional. If true, delete all runs of the workflow. Only allowed when status is `deleted`.",
                   "type": "boolean"
                 },
-                "input_parameters": {
-                  "description": "Optional. Additional input parameters that override the ones from the workflow specification. Only allowed when status is `start`.",
-                  "type": "object"
-                },
-                "operational_options": {
-                  "description": "Optional. Additional operational options for workflow execution. Only allowed when status is `start`.",
-                  "type": "object"
-                },
-                "restart": {
-                  "description": "Optional. If true, restart the given workflow. Only allowed when status is `start`.",
-                  "type": "boolean"
-                },
                 "workspace": {
                   "description": "Optional, but must be set to true if provided. If true, delete also the workspace of the workflow. Only allowed when status is `deleted`.",
                   "type": "boolean"
@@ -5980,11 +5964,11 @@
             "description": "Request succeeded. Info about a workflow, including the status is returned.",
             "examples": {
               "application/json": {
-                "message": "Workflow successfully launched",
-                "status": "created",
+                "message": "Workflow successfully stopped",
+                "status": "stopped",
                 "user": "00000000-0000-0000-0000-000000000000",
                 "workflow_id": "256b25f4-4cfb-4684-b7a8-73872ef455a1",
-                "workflow_name": "mytest"
+                "workflow_name": "mytest.1"
               }
             },
             "schema": {
@@ -5992,7 +5976,7 @@
             }
           },
           "400": {
-            "description": "Request failed. The incoming payload seems malformed.",
+            "description": "Request failed. The incoming payload seems malformed, or the status is not `stop` or `deleted`. Starting a workflow has its own endpoint.",
             "examples": {
               "application/json": {
                 "message": "Malformed request."
@@ -6043,10 +6027,10 @@
             }
           },
           "409": {
-            "description": "Request failed. The workflow could not be started due to a conflict.",
+            "description": "Request failed. The workflow cannot change to the requested status, or its workspace is being modified.",
             "examples": {
               "application/json": {
-                "message": "Workflow 256b25f4-4cfb-4684-b7a8-73872ef455a1 could not be started because it is already running."
+                "message": "Workflow 256b25f4-4cfb-4684-b7a8-73872ef455a1 is not running."
               }
             },
             "schema": {
@@ -6077,22 +6061,6 @@
             "examples": {
               "application/json": {
                 "message": "Internal controller error."
-              }
-            },
-            "schema": {
-              "properties": {
-                "message": {
-                  "type": "string"
-                }
-              },
-              "type": "object"
-            }
-          },
-          "501": {
-            "description": "Request failed. The specified status change is not implemented.",
-            "examples": {
-              "application/json": {
-                "message": "Status resume is not supported yet."
               }
             },
             "schema": {

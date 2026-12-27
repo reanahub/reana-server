@@ -280,10 +280,7 @@ def _rate_limit_key():
 
 def _is_workflow_start_request():
     """Return whether the request starts a workflow."""
-    return request.endpoint == "workflows.start_workflow" or (
-        request.endpoint == "workflows.set_workflow_status"
-        and request.args.get("status") == "start"
-    )
+    return request.endpoint == "workflows.start_workflow"
 
 
 def _set_rate_limit():
@@ -295,11 +292,6 @@ def _set_rate_limit():
     cache therefore uses the guest bucket for the first authenticated request,
     and endpoint authentication warms the cache afterwards.
     """
-    if (
-        request.endpoint == "workflows.set_workflow_status"
-        and request.args.get("status") == "start"
-    ):
-        return current_app.config["REANA_RATELIMIT_SLOW"]
     endpoint_limits = current_app.config.get("RATELIMIT_PER_ENDPOINT", {})
     if request.endpoint in endpoint_limits:
         return endpoint_limits[request.endpoint]

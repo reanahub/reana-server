@@ -138,7 +138,7 @@ from reana_server.workspace_mutations import (
 from reana_server.workflow_creation import create_workflow_on_controller
 import marshmallow
 from webargs import fields, validate
-from webargs.flaskparser import use_kwargs
+from webargs.flaskparser import parser, use_kwargs
 
 try:
     from urllib import parse as urlparse
@@ -1256,9 +1256,6 @@ def create_workflow(user):  # noqa
               {
                 "message": "An internal server error occurred."
               }
-        501:
-          description: >-
-            Request failed. Not implemented.
     """
     bundle_dir = None
     bundle_members = None
@@ -1266,9 +1263,6 @@ def create_workflow(user):  # noqa
     seed_members = None
     seed_bytes = 0
     try:
-        if request.args.get("spec"):
-            return jsonify("Not implemented"), 501
-
         # Parse the JSON body at most once, and only after bounding its size: a
         # released client posts its whole serialized specification here.
         if request.is_json:
@@ -3195,26 +3189,13 @@ def start_workflow(workflow_id_or_name, user, **parameters):  # noqa
 @use_kwargs(
     {"status": fields.Str(required=True)}, location="query", unknown=marshmallow.EXCLUDE
 )
-@use_kwargs(
-    {
-        # parameters for "start"
-        "input_parameters": fields.Dict(),
-        "operational_options": fields.Dict(),
-        "restart": fields.Boolean(),
-        # parameters for "deleted"
-        "all_runs": fields.Boolean(),
-        "workspace": fields.Boolean(),
-    },
-    location="json",
-)
-def set_workflow_status(workflow_id_or_name, user, status, **parameters):  # noqa
+def set_workflow_status(workflow_id_or_name, user, status):  # noqa
     r"""Set workflow status.
     ---
     put:
       summary: Set status of a workflow.
       description: >-
-        This resource reports the status of a workflow.
-        Resource is expecting a workflow UUID.
+        This resource stops or deletes a workflow.
       operationId: set_workflow_status
       consumes:
         - application/json
@@ -3229,13 +3210,11 @@ def set_workflow_status(workflow_id_or_name, user, status, **parameters):  # noq
         - name: status
           in: query
           description: >-
-            Required. New workflow status. The `start` value is retained for
-            compatibility; new clients should use
+            Required. New workflow status. To start a workflow, use
             POST /api/workflows/<workflow_id_or_name>/start.
           required: true
           type: string
           enum:
-            - start
             - stop
             - deleted
         - name: parameters
@@ -3246,22 +3225,6 @@ def set_workflow_status(workflow_id_or_name, user, status, **parameters):  # noq
           schema:
             type: object
             properties:
-              input_parameters:
-                description: >-
-                  Optional. Additional input parameters that override the ones
-                  from the workflow specification. Only allowed when status is
-                  `start`.
-                type: object
-              operational_options:
-                description: >-
-                  Optional. Additional operational options for workflow
-                  execution. Only allowed when status is `start`.
-                type: object
-              restart:
-                description: >-
-                  Optional. If true, restart the given workflow. Only allowed
-                  when status is `start`.
-                type: boolean
               all_runs:
                 description: >-
                   Optional. If true, delete all runs of the workflow.
@@ -3283,15 +3246,17 @@ def set_workflow_status(workflow_id_or_name, user, status, **parameters):  # noq
           examples:
             application/json:
               {
-                "message": "Workflow successfully launched",
+                "message": "Workflow successfully stopped",
                 "workflow_id": "256b25f4-4cfb-4684-b7a8-73872ef455a1",
-                "workflow_name": "mytest",
-                "status": "created",
+                "workflow_name": "mytest.1",
+                "status": "stopped",
                 "user": "00000000-0000-0000-0000-000000000000"
               }
         400:
           description: >-
-            Request failed. The incoming payload seems malformed.
+            Request failed. The incoming payload seems malformed, or the
+            status is not `stop` or `deleted`. Starting a workflow has its
+            own endpoint.
           schema:
             type: object
             properties:
@@ -3335,8 +3300,8 @@ def set_workflow_status(workflow_id_or_name, user, status, **parameters):  # noq
               }
         409:
           description: >-
-            Request failed. The workflow could not be started due to a
-            conflict.
+            Request failed. The workflow cannot change to the requested
+            status, or its workspace is being modified.
           schema:
             type: object
             properties:
@@ -3346,8 +3311,7 @@ def set_workflow_status(workflow_id_or_name, user, status, **parameters):  # noq
             application/json:
               {
                 "message": "Workflow 256b25f4-4cfb-4684-b7a8-73872ef455a1
-                            could not be started because it is already
-                            running."
+                            is not running."
               }
         429:
           description: Request rate limit exceeded.
@@ -3378,31 +3342,29 @@ def set_workflow_status(workflow_id_or_name, user, status, **parameters):  # noq
               {
                 "message": "Internal controller error."
               }
-        501:
-          description: >-
-            Request failed. The specified status change is not implemented.
-          schema:
-            type: object
-            properties:
-              message:
-                type: string
-          examples:
-            application/json:
-              {
-                "message": "Status resume is not supported yet."
-              }
     """
+    if status == "start":
+        return (
+            jsonify(
+                {
+                    "message": "To start a workflow, use POST "
+                    "/api/workflows/<workflow_id_or_name>/start."
+                }
+            ),
+            400,
+        )
+    if status not in ("stop", "deleted"):
+        return jsonify({"message": "Status must be `stop` or `deleted`."}), 400
+    # Validate the body only now, so that a start request with former start
+    # options gets the guidance above.
+    parser.parse(
+        {"all_runs": fields.Boolean(), "workspace": fields.Boolean()},
+        request,
+        location="json",
+    )
     try:
         if not workflow_id_or_name:
             raise ValueError("workflow_id_or_name is not supplied")
-
-        if status == "start":
-            response, status_code = _submit_workflow(
-                workflow_id_or_name, user, **parameters
-            )
-            # Preserve the legacy response shape of this endpoint.
-            response.pop("run_number", None)
-            return jsonify(response), status_code
 
         parameters = request.json if request.is_json else None
 
