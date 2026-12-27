@@ -5706,7 +5706,6 @@
               "application/json": {
                 "created": "2018-10-29T12:50:12",
                 "id": "4e576cf9-a946-4346-9cde-7712f8dcbb3f",
-                "logs": "",
                 "name": "mytest.1",
                 "progress": {
                   "current_command": "None",
@@ -5739,9 +5738,6 @@
                   "type": "string"
                 },
                 "id": {
-                  "type": "string"
-                },
-                "logs": {
                   "type": "string"
                 },
                 "name": {

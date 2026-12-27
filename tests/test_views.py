@@ -4656,3 +4656,36 @@ def test_get_workflow_diff_rejects_invalid_brief(app, user0, auth_headers, brief
     assert res.status_code == 400
     assert res.json == {"message": "Field 'brief': Not a valid boolean."}
     http_client.request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "controller_reply",
+    [{}, {"logs": None}, {"logs": '{"job_logs": {}}'}],
+    ids=["absent", "null", "string"],
+)
+def test_get_workflow_status_omits_logs(app, user0, auth_headers, controller_reply):
+    """The status reply has no logs, whatever the controller sends."""
+    reply = {
+        "id": "4e576cf9-a946-4346-9cde-7712f8dcbb3f",
+        "name": "mytest.1",
+        "created": "2018-10-29T12:50:12",
+        "status": "running",
+        "user": str(user0.id_),
+        "progress": {"current_command": None, "current_step_name": None},
+        **controller_reply,
+    }
+    rwc_mock = Mock()
+    rwc_mock.api.get_workflow_status.return_value.result.return_value = (
+        dict(reply),
+        Mock(status_code=200),
+    )
+    with app.test_client() as client, patch(
+        "reana_server.rest.workflows.current_rwc_api_client", rwc_mock
+    ):
+        res = client.get(
+            url_for("workflows.get_workflow_status", workflow_id_or_name="mytest.1"),
+            headers=auth_headers(user0),
+        )
+    assert res.status_code == 200
+    reply.pop("logs", None)
+    assert res.json == reply

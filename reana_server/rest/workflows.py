@@ -1974,14 +1974,11 @@ def get_workflow_status(workflow_id_or_name, user):  # noqa
                   current_step_name:
                     type: string
                     x-nullable: true
-              logs:
-                type: string
           examples:
             application/json:
               {
                 "created": "2018-10-29T12:50:12",
                 "id": "4e576cf9-a946-4346-9cde-7712f8dcbb3f",
-                "logs": "",
                 "name": "mytest.1",
                 "progress": {
                   "current_command": None,
@@ -2064,6 +2061,10 @@ def get_workflow_status(workflow_id_or_name, user):  # noqa
         response, http_response = current_rwc_api_client.api.get_workflow_status(
             user=str(user.id_), workflow_id_or_name=workflow_id_or_name
         ).result()
+        # Job logs come only from the logs endpoint. An older bundled
+        # controller specification turns the missing field into `None`, and an
+        # older controller still sends it.
+        response.pop("logs", None)
 
         return jsonify(response), http_response.status_code
     except HTTPError as e:
