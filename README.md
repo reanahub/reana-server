@@ -46,14 +46,14 @@ Two ways to resolve it, and they can be combined:
 - **Link accounts by hand**, one at a time, as they need access again:
 
   ```console
-  $ flask reana-admin create-admin-user \
+  $ flask reana-admin link-user-identity \
         --email jane.doe@example.org \
         --idp-issuer https://issuer.example.org \
         --idp-subject oidc-subject
   ```
 
-  (works for any existing user, not only admins — see
-  `flask reana-admin --help`).
+  This command links any existing REANA account. Use `create-admin-user`
+  specifically to bootstrap the administrator account.
 
 - **Enable automatic email-based linking**, so a user whose verified IdP email
   matches their existing REANA account's email is linked on first login with no
@@ -78,6 +78,34 @@ Two ways to resolve it, and they can be combined:
   comma-separated list of issuers for which the administrator explicitly attests
   that their asserted email can be trusted without that claim; it does not
   weaken the check for any other issuer.
+
+### Re-linking an account after an issuer change
+
+If the identity provider's public URL changes, existing accounts remain linked
+to the old `(issuer, subject)` pair. After verifying that the new identity
+belongs to the same person, an administrator can preview a replacement:
+
+```console
+$ flask reana-admin link-user-identity \
+      --email jane.doe@example.org \
+      --idp-issuer https://new-issuer.example.org \
+      --idp-subject verified-subject \
+      --force --dry-run
+```
+
+The preview prints the old and new identities without committing the change.
+Both preview and apply reject issuers or subjects longer than the database's
+255-character limit; identity values are never truncated. Remove `--dry-run` to
+apply it. The account keeps its internal ID, workflows, profile and permissions.
+Without `--force`, replacing an existing link is refused; even with `--force`,
+an identity belonging to another account cannot be taken over. Successful
+changes are logged with the account ID and both identities; dry runs and
+unchanged links are not logged as changes.
+
+Subjects are unique only within an issuer. The same subject string from two
+issuers is not proof that the identities belong to the same person. This is an
+explicit administrator operation, not automatic re-linking at login, and it does
+not change the deployment's trusted issuer configuration.
 
 REANA Server validates API access tokens statelessly. Issuer, audience,
 signature, expiry, and the configured REANA role are checked on every protected

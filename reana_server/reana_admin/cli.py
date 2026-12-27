@@ -153,28 +153,64 @@ def users_create_default(email, id_, idp_issuer, idp_subject):
 @click.option("--idp-issuer", required=True, help="Trusted OIDC issuer URL.")
 @click.option("--idp-subject", required=True, help="Immutable OIDC subject.")
 @click.option(
+    "--force",
+    is_flag=True,
+    help="Replace this user's existing identity link after verifying the new identity.",
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     help="Validate the single-user link without committing it.",
 )
 @with_appcontext
-def link_user_identity_command(email, idp_issuer, idp_subject, dry_run):
-    """Explicitly link one existing user during an OIDC migration."""
+def link_user_identity_command(email, idp_issuer, idp_subject, force, dry_run):
+    """Explicitly link or re-link one existing user during an OIDC migration."""
     try:
         user = get_user_by_email(email)
         if user is None:
             raise ValueError(f"No REANA user exists for '{email}'.")
-        link_user_identity(user, idp_issuer, idp_subject)
-        user_email = user.email
-        if dry_run:
+        # Keep the report independent of SQLAlchemy attribute expiry on commit
+        # or rollback, and retain the old values before changing the link.
+        user_id, user_email = str(user.id_), user.email
+        old_issuer, old_subject = user.idp_issuer, user.idp_subject
+        changed = (old_issuer, old_subject) != (idp_issuer, idp_subject)
+        link_user_identity(user, idp_issuer, idp_subject, force=force)
+        if dry_run or not changed:
             Session.rollback()
-            click.echo(f"Would link {user_email} to {idp_issuer} / {idp_subject}.")
         else:
             Session.commit()
-            click.echo(f"Linked {user_email} to {idp_issuer} / {idp_subject}.")
     except Exception as error:
         Session.rollback()
         raise click.ClickException(str(error)) from error
+
+    if not changed:
+        click.echo(
+            f"{user_email} is already linked to {idp_issuer!r} / "
+            f"{idp_subject!r}; no changes made."
+        )
+        return
+    if old_issuer or old_subject:
+        details = (
+            f"{user_email} from {old_issuer!r} / {old_subject!r} "
+            f"to {idp_issuer!r} / {idp_subject!r}"
+        )
+        action, completed = "relink", "Relinked"
+    else:
+        details = f"{user_email} to {idp_issuer!r} / {idp_subject!r}"
+        action, completed = "link", "Linked"
+    if dry_run:
+        click.echo(f"Would {action} {details}.")
+    else:
+        logging.info(
+            "Changed OIDC identity for REANA user %s (%r): (%r, %r) -> (%r, %r).",
+            user_id,
+            user_email,
+            old_issuer,
+            old_subject,
+            idp_issuer,
+            idp_subject,
+        )
+        click.echo(f"{completed} {details}.")
 
 
 @reana_admin.command("gitlab-webhook-revoke")

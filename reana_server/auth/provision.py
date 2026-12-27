@@ -214,21 +214,31 @@ def get_user_by_email(email):
     return users[0] if users else None
 
 
-def link_user_identity(user, iss, sub):
-    """Explicitly link one REANA user to one immutable OIDC identity.
+def link_user_identity(user, iss, sub, *, force=False):
+    """Explicitly link one REANA user to one OIDC identity.
 
-    The operation is idempotent for an identical existing link and refuses
-    to move either side of an existing link. The caller owns the transaction.
+    An identical link is a no-op. Replacing a user's existing link requires
+    an explicit administrator override; an identity belonging to another
+    user can never be taken over. The caller owns the transaction.
     """
     if not iss or not sub:
         raise ProvisioningError("OIDC issuer and subject must both be provided.")
+    for name, value in (("issuer", iss), ("subject", sub)):
+        if len(value) > _MAX_CLAIM_LENGTH:
+            raise ProvisioningError(
+                f"OIDC {name} exceeds the maximum allowed length of "
+                f"{_MAX_CLAIM_LENGTH} characters."
+            )
     identity_owner = get_user_by_idp_identity(sub, iss)
     if identity_owner and identity_owner.id_ != user.id_:
         raise ProvisioningError("OIDC identity is already linked to another user.")
     if user.idp_issuer or user.idp_subject:
         if user.idp_issuer == iss and user.idp_subject == sub:
             return user
-        raise ProvisioningError("User is already linked to a different OIDC identity.")
+        if not force:
+            raise ProvisioningError(
+                "User is already linked to a different OIDC identity."
+            )
     user.idp_issuer = iss
     user.idp_subject = sub
     return user
