@@ -4598,7 +4598,12 @@ def _get_workflow_diff(app, user0, auth_headers, query, reply=None):
 
     http_client = Mock()
     http_client.request.return_value.result.return_value = (
-        reply or {"reana_specification": {}, "workspace_listing": ""},
+        reply
+        or {
+            "reana_specification": {},
+            "workspace_listing": "",
+            "workspace_warnings": [],
+        },
         Mock(status_code=200),
     )
     rwc_client = BaseAPIClient(
@@ -4621,7 +4626,21 @@ def _get_workflow_diff(app, user0, auth_headers, query, reply=None):
     return res, http_client
 
 
-def test_get_workflow_diff_relays_structured_reply(app, user0, auth_headers):
+@pytest.mark.parametrize(
+    "workspace_listing, workspace_warnings",
+    [
+        ("Only in myanalysis.1: code\n", []),
+        (
+            "Only in myanalysis.1: code\n",
+            ["Cannot compare myanalysis.1/a and myanalysis.2/a: Permission denied."],
+        ),
+        (None, ["Workspace of myanalysis.2 does not exist."]),
+    ],
+    ids=["complete", "incomplete", "not compared"],
+)
+def test_get_workflow_diff_relays_structured_reply(
+    app, user0, auth_headers, workspace_listing, workspace_warnings
+):
     """The diff reply reaches the client as JSON, unchanged."""
     reply = {
         "reana_specification": {
@@ -4632,7 +4651,8 @@ def test_get_workflow_diff_relays_structured_reply(app, user0, auth_headers):
             ],
             "workflow": [],
         },
-        "workspace_listing": "Only in myanalysis.1: code\n",
+        "workspace_listing": workspace_listing,
+        "workspace_warnings": workspace_warnings,
     }
     res, _ = _get_workflow_diff(app, user0, auth_headers, {}, reply=reply)
     assert res.status_code == 200

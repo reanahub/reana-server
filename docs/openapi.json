@@ -3779,7 +3779,8 @@
                   "outputs": [],
                   "workflow": []
                 },
-                "workspace_listing": "Only in myanalysis.1: code\n"
+                "workspace_listing": "Only in myanalysis.1: code\n",
+                "workspace_warnings": []
               }
             },
             "schema": {
@@ -3795,13 +3796,22 @@
                   "type": "object"
                 },
                 "workspace_listing": {
-                  "description": "Differences between the two workspaces, as the text of a recursive diff. Empty when there are no differences.",
-                  "type": "string"
+                  "description": "Differences between the two workspaces, as the text of a recursive diff. Empty when there are no differences. Null when the workspaces cannot be compared at all, for example when a workspace does not exist.",
+                  "type": "string",
+                  "x-nullable": true
+                },
+                "workspace_warnings": {
+                  "description": "Reasons why the workspace comparison is incomplete, such as entries that cannot be read or limits that end the comparison. Empty if and only if the workspace comparison is complete. Every warning means an incomplete comparison.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
                 }
               },
               "required": [
                 "reana_specification",
-                "workspace_listing"
+                "workspace_listing",
+                "workspace_warnings"
               ],
               "type": "object"
             }
