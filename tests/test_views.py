@@ -4590,3 +4590,40 @@ def test_invalid_arguments_return_400_with_message(
     assert res.status_code == 400
     assert res.content_type == "application/json"
     assert res.json == {"message": message}
+
+
+@pytest.mark.parametrize(
+    "query, expected_context_lines",
+    [({}, "5"), ({"context_lines": "2"}, "2")],
+)
+def test_get_workflow_diff_forwards_context_lines(
+    app, user0, auth_headers, query, expected_context_lines
+):
+    """The diff request passes the controller's request validation."""
+    from reana_commons.api_client import BaseAPIClient
+
+    http_client = Mock()
+    http_client.request.return_value.result.return_value = (
+        {"reana_specification": "", "workspace_listing": ""},
+        Mock(status_code=200),
+    )
+    rwc_client = BaseAPIClient(
+        "reana-workflow-controller",
+        http_client=http_client,
+        server_url="http://reana-workflow-controller",
+    )._client
+    with app.test_client() as client, patch(
+        "reana_server.rest.workflows.current_rwc_api_client", rwc_client
+    ):
+        res = client.get(
+            url_for(
+                "workflows.get_workflow_diff",
+                workflow_id_or_name_a="a",
+                workflow_id_or_name_b="b",
+            ),
+            headers=auth_headers(user0),
+            query_string=query,
+        )
+    assert res.status_code == 200
+    request_params = http_client.request.call_args.args[0]
+    assert request_params["params"]["context_lines"] == expected_context_lines

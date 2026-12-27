@@ -4342,7 +4342,7 @@ def get_workflow_diff(workflow_id_or_name_a, workflow_id_or_name_b, user):  # no
     """
     try:
         brief = json.loads(request.args.get("brief", "false").lower())
-        context_lines = request.args.get("context_lines", 5)
+        context_lines = request.args.get("context_lines", "5")
         if not workflow_id_or_name_a or not workflow_id_or_name_b:
             raise ValueError("Workflow id or name is not supplied")
 
