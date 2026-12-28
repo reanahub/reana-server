@@ -5501,7 +5501,7 @@
     },
     "/api/workflows/{workflow_id_or_name}/specification": {
       "get": {
-        "description": "This resource returns the REANA workflow specification used to start the workflow run. Resource is expecting a workflow UUID.",
+        "description": "This resource returns the REANA workflow specification used to start the workflow run. Resource is expecting a workflow UUID or name.",
         "operationId": "get_workflow_specification",
         "parameters": [
           {
@@ -5537,6 +5537,11 @@
                   "outputs": {
                     "files": [
                       "results/greetings.txt"
+                    ]
+                  },
+                  "tests": {
+                    "files": [
+                      "tests/greetings.feature"
                     ]
                   },
                   "workflow": {
@@ -5602,6 +5607,18 @@
                       },
                       "type": "object"
                     },
+                    "tests": {
+                      "properties": {
+                        "files": {
+                          "description": "Gherkin feature files of the tests.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "type": "object"
+                    },
                     "version": {
                       "type": "string"
                     },
@@ -5623,6 +5640,21 @@
                           "x-nullable": true
                         },
                         "type": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "workspace": {
+                      "properties": {
+                        "retention_days": {
+                          "additionalProperties": {
+                            "type": "integer"
+                          },
+                          "description": "Number of days to keep the workspace files matching each pattern.",
+                          "type": "object"
+                        },
+                        "root_path": {
                           "type": "string"
                         }
                       },

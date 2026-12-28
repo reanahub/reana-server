@@ -1542,7 +1542,7 @@ def get_workflow_specification(workflow_id_or_name, user):  # noqa
       summary: Get the specification used for this workflow run.
       description: >-
         This resource returns the REANA workflow specification used to start
-        the workflow run. Resource is expecting a workflow UUID.
+        the workflow run. Resource is expecting a workflow UUID or name.
       operationId: get_workflow_specification
       produces:
         - application/json
@@ -1590,6 +1590,14 @@ def get_workflow_specification(workflow_id_or_name, user):  # noqa
                         type: array
                         items:
                           type: string
+                  tests:
+                    type: object
+                    properties:
+                      files:
+                        type: array
+                        description: Gherkin feature files of the tests.
+                        items:
+                          type: string
                   version:
                     type: string
                   workflow:
@@ -1607,6 +1615,18 @@ def get_workflow_specification(workflow_id_or_name, user):  # noqa
                         type: string
                       file:
                         type: string
+                  workspace:
+                    type: object
+                    properties:
+                      root_path:
+                        type: string
+                      retention_days:
+                        type: object
+                        description: >-
+                          Number of days to keep the workspace files matching
+                          each pattern.
+                        additionalProperties:
+                          type: integer
           examples:
             application/json:
               {
@@ -1627,6 +1647,11 @@ def get_workflow_specification(workflow_id_or_name, user):  # noqa
                   "outputs": {
                     "files": [
                       "results/greetings.txt"
+                    ]
+                  },
+                  "tests": {
+                    "files": [
+                      "tests/greetings.feature"
                     ]
                   },
                   "workflow": {
