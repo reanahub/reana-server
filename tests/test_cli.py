@@ -20,6 +20,7 @@ import pytest
 from click.testing import CliRunner
 from flask.cli import ScriptInfo
 from kubernetes.client.rest import ApiException
+from reana_commons.config import REANA_RUNTIME_KUBERNETES_NAMESPACE
 from reana_commons.errors import REANAEmailNotificationError
 from reana_commons.testing import make_mock_api_client
 from sqlalchemy.orm import Session as SAOrmSession
@@ -900,11 +901,12 @@ def test_interactive_session_cleanup(
     """Test closure of long running interactive sessions."""
     runner = CliRunner()
 
+    session_name = f"worker-lab-run-session-{sample_serial_workflow_in_db.id_}"
     mock_session_pod = MagicMock()
-    mock_session_pod.metadata.name = f"run-session-{sample_serial_workflow_in_db.id_}-a"
+    mock_session_pod.metadata.name = f"{session_name}-a"
     session_secret = "per-session-secret"
     interactive_session = InteractiveSession(
-        name=f"run-session-{sample_serial_workflow_in_db.id_}",
+        name=session_name,
         path=f"/{sample_serial_workflow_in_db.id_}",
         owner_id=sample_serial_workflow_in_db.owner_id,
         session_secret=session_secret,
@@ -954,7 +956,8 @@ def test_interactive_session_cleanup(
                 "label_selector"
             ] == ("reana.io/runtime=session,app.kubernetes.io/instance=reana")
             mock_requests.assert_called_once_with(
-                ANY,
+                f"http://{session_name}.{REANA_RUNTIME_KUBERNETES_NAMESPACE}"
+                f":8081/{sample_serial_workflow_in_db.id_}/api/status",
                 headers={"Authorization": f"token {session_secret}"},
                 timeout=10,
             )

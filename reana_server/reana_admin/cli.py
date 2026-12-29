@@ -1352,7 +1352,8 @@ def interactive_session_cleanup(  # noqa: C901
 
         try:
             session_status = requests.get(
-                f"http://reana-run-session-{workflow_id}.{REANA_RUNTIME_KUBERNETES_NAMESPACE}:8081/{workflow_id}/api/status",
+                f"http://{matching_session.name}.{REANA_RUNTIME_KUBERNETES_NAMESPACE}"
+                f":8081/{workflow_id}/api/status",
                 headers={"Authorization": f"token {token}"},
                 timeout=10,
             ).json()
