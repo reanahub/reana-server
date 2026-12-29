@@ -914,10 +914,10 @@ def test_interactive_session_cleanup(
     session.commit()
     mock_session_pod.spec.containers[0].args = []
     mock_session_pod.metadata.labels = {
-        "app": mock_session_pod.metadata.name,
-        "reana_workflow_mode": "session",
-        "reana-run-session-workflow-uuid": str(sample_serial_workflow_in_db.id_),
-        "user-uuid": str(sample_serial_workflow_in_db.owner_id),
+        "reana.io/workflow-uuid": str(sample_serial_workflow_in_db.id_),
+        "reana.io/user-uuid": str(sample_serial_workflow_in_db.owner_id),
+        "reana.io/runtime": "session",
+        "app.kubernetes.io/instance": "reana",
     }
     mock_pod_list = Mock()
     mock_pod_list.items = [mock_session_pod]
@@ -950,6 +950,9 @@ def test_interactive_session_cleanup(
                 ],
             )
             assert output in result.output
+            assert mock_k8s_api_client.list_namespaced_pod.call_args.kwargs[
+                "label_selector"
+            ] == ("reana.io/runtime=session,app.kubernetes.io/instance=reana")
             mock_requests.assert_called_once_with(
                 ANY,
                 headers={"Authorization": f"token {session_secret}"},
@@ -978,10 +981,10 @@ def test_interactive_session_cleanup_by_user_closes_immediately(
     session.commit()
     mock_session_pod.spec.containers[0].args = []
     mock_session_pod.metadata.labels = {
-        "app": mock_session_pod.metadata.name,
-        "reana_workflow_mode": "session",
-        "reana-run-session-workflow-uuid": str(sample_serial_workflow_in_db.id_),
-        "user-uuid": str(sample_serial_workflow_in_db.owner_id),
+        "reana.io/workflow-uuid": str(sample_serial_workflow_in_db.id_),
+        "reana.io/user-uuid": str(sample_serial_workflow_in_db.owner_id),
+        "reana.io/runtime": "session",
+        "app.kubernetes.io/instance": "reana",
     }
     mock_pod_list = Mock()
     mock_pod_list.items = [mock_session_pod]
@@ -1008,7 +1011,10 @@ def test_interactive_session_cleanup_by_user_closes_immediately(
             mock_requests.assert_not_called()
             mock_k8s_api_client.list_namespaced_pod.assert_called_once()
             _, kwargs = mock_k8s_api_client.list_namespaced_pod.call_args
-            assert f"user-uuid={user0.id_}" in kwargs["label_selector"]
+            assert kwargs["label_selector"] == (
+                "reana.io/runtime=session,app.kubernetes.io/instance=reana,"
+                f"reana.io/user-uuid={user0.id_}"
+            )
 
 
 @patch("reana_server.reana_admin.cli.requests.get")
@@ -1037,10 +1043,10 @@ def test_interactive_session_cleanup_by_user_closes_pre_upgrade_session(
     session.commit()
     mock_session_pod.spec.containers[0].args = []
     mock_session_pod.metadata.labels = {
-        "app": mock_session_pod.metadata.name,
-        "reana_workflow_mode": "session",
-        "reana-run-session-workflow-uuid": str(sample_serial_workflow_in_db.id_),
-        "user-uuid": str(sample_serial_workflow_in_db.owner_id),
+        "reana.io/workflow-uuid": str(sample_serial_workflow_in_db.id_),
+        "reana.io/user-uuid": str(sample_serial_workflow_in_db.owner_id),
+        "reana.io/runtime": "session",
+        "app.kubernetes.io/instance": "reana",
     }
     mock_pod_list = Mock()
     mock_pod_list.items = [mock_session_pod]
@@ -1112,10 +1118,10 @@ def test_revoke_identity_closes_everything(
     session.commit()
     mock_session_pod.spec.containers[0].args = []
     mock_session_pod.metadata.labels = {
-        "app": mock_session_pod.metadata.name,
-        "reana_workflow_mode": "session",
-        "reana-run-session-workflow-uuid": str(sample_serial_workflow_in_db.id_),
-        "user-uuid": str(sample_serial_workflow_in_db.owner_id),
+        "reana.io/workflow-uuid": str(sample_serial_workflow_in_db.id_),
+        "reana.io/user-uuid": str(sample_serial_workflow_in_db.owner_id),
+        "reana.io/runtime": "session",
+        "app.kubernetes.io/instance": "reana",
     }
     mock_pod_list = Mock()
     mock_pod_list.items = [mock_session_pod]

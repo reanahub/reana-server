@@ -22,6 +22,7 @@ from click.core import ParameterSource
 from flask.cli import with_appcontext
 from kubernetes.client.rest import ApiException
 from reana_commons.config import (
+    REANA_COMPONENT_PREFIX,
     REANA_RESOURCE_HEALTH_COLORS,
     REANA_RUNTIME_KUBERNETES_NAMESPACE,
 )
@@ -1258,9 +1259,11 @@ def interactive_session_cleanup(  # noqa: C901
             f"Starting to close interactive sessions running longer than {days} days.."
         )
     click.echo("Fetching interactive session pods..")
-    label_selector = "reana_workflow_mode=session"
+    label_selector = (
+        f"reana.io/runtime=session,app.kubernetes.io/instance={REANA_COMPONENT_PREFIX}"
+    )
     if user is not None:
-        label_selector += f",user-uuid={user.id_}"
+        label_selector += f",reana.io/user-uuid={user.id_}"
     try:
         pods = current_k8s_corev1_api_client.list_namespaced_pod(
             namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
@@ -1277,8 +1280,8 @@ def interactive_session_cleanup(  # noqa: C901
     for pod in pods:
         pod_name = getattr(getattr(pod, "metadata", None), "name", "<unknown>")
         try:
-            workflow_id = pod.metadata.labels["reana-run-session-workflow-uuid"]
-            user_id = pod.metadata.labels["user-uuid"]
+            workflow_id = pod.metadata.labels["reana.io/workflow-uuid"]
+            user_id = pod.metadata.labels["reana.io/user-uuid"]
             workflow = (
                 Session.query(Workflow)
                 .filter_by(id_=workflow_id, owner_id=user_id)
