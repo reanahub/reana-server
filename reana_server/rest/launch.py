@@ -25,7 +25,6 @@ from reana_commons.config import SHARED_VOLUME_PATH
 from reana_commons.errors import REANAValidationError, REANAQuotaExceededError
 from reana_commons.validation.utils import validate_workflow_name
 from reana_db.database import Session
-from reana_db.models import RunStatus
 from reana_db.utils import (
     _get_workflow_with_uuid_or_name,
     build_workspace_path,
@@ -48,6 +47,7 @@ from reana_server.specification_bundles import (
 )
 from reana_server.utils import (
     get_fetched_workflows_dir,
+    mark_workflow_deleted,
     prevent_disk_quota_excess,
     publish_workflow_submission,
     get_workspace_retention_rules,
@@ -81,16 +81,14 @@ def _resolve_created_workflow(response, expected_workflow_uuid, user_id):
         except ValueError:
             pass
         else:
-            unexpected_workflow.status = RunStatus.deleted
-            Session.commit()
+            mark_workflow_deleted(unexpected_workflow)
             shutil.rmtree(unexpected_workflow.workspace_path, ignore_errors=True)
     raise RuntimeError("Controller returned an unexpected workflow id.")
 
 
 def _compensate_failed_creation(workflow):
     """Remove a controller-created workflow after an ambiguous failure."""
-    workflow.status = RunStatus.deleted
-    Session.commit()
+    mark_workflow_deleted(workflow)
     shutil.rmtree(workflow.workspace_path, ignore_errors=True)
 
 
@@ -320,8 +318,7 @@ def launch(user, url, name="", parameters="{}", specification=None):
             if os.path.abspath(workflow.workspace_path) != os.path.abspath(
                 workspace_path
             ):
-                workflow.status = RunStatus.deleted
-                Session.commit()
+                mark_workflow_deleted(workflow)
                 shutil.rmtree(workflow.workspace_path, ignore_errors=True)
                 raise RuntimeError("Controller created an unexpected workspace path.")
             try:
@@ -331,8 +328,7 @@ def launch(user, url, name="", parameters="{}", specification=None):
                         "The fetched workflow changed while its workspace was seeded."
                     )
             except Exception:
-                workflow.status = RunStatus.deleted
-                Session.commit()
+                mark_workflow_deleted(workflow)
                 shutil.rmtree(workflow.workspace_path, ignore_errors=True)
                 raise
 

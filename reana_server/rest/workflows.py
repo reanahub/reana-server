@@ -27,6 +27,7 @@ import yaml
 from bravado.exception import BravadoTimeoutError, HTTPError
 from flask import Blueprint, Response, g, jsonify, request, stream_with_context
 from jsonschema.exceptions import ValidationError
+from sqlalchemy import inspect
 from sqlalchemy.orm import joinedload
 from werkzeug.exceptions import RequestEntityTooLarge
 from reana_commons import workspace
@@ -115,6 +116,7 @@ from reana_server.utils import (
     get_quota_excess_message,
     get_workspace_retention_rules,
     is_uuid_v4,
+    mark_workflow_deleted,
     prevent_disk_quota_excess,
     publish_workflow_submission,
 )
@@ -248,23 +250,28 @@ def _compensate_failed_workflow_create(workflow, user):
     Each cleanup action converges on the desired final state and is therefore
     safe to retry: the row is marked deleted, the workspace is absent, workflow
     disk usage is recalculated as zero, and user disk usage is recalculated from
-    all workflow resources. Failures in one cleanup action do not prevent the
-    remaining actions from being attempted.
+    all workflow resources. The workspace and the disk usage are cleaned up
+    only once the workflow is marked deleted, so that a workflow started
+    meanwhile, or whose status cannot be stored, keeps them; the disk usage
+    updates are attempted independently.
     """
+    # Read the identifiers without the database, which may be failing.
+    workflow_id = inspect(workflow).identity[0]
+    user_id = inspect(user).identity[0]
     # The failed quota operation may have left the scoped session in a failed
     # transaction. Start compensation from a clean transaction boundary.
     Session.rollback()
 
     try:
-        workflow.status = RunStatus.deleted
-        Session.commit()
+        mark_workflow_deleted(workflow)
+        workspace_path = workflow.workspace_path
     except Exception:
-        Session.rollback()
         logging.exception(
-            "Could not mark partially created workflow %s as deleted.", workflow.id_
+            "Could not mark partially created workflow %s as deleted.", workflow_id
         )
+        return
 
-    shutil.rmtree(workflow.workspace_path, ignore_errors=True)
+    shutil.rmtree(workspace_path, ignore_errors=True)
 
     try:
         store_workflow_disk_quota(
@@ -274,7 +281,7 @@ def _compensate_failed_workflow_create(workflow, user):
         Session.rollback()
         logging.exception(
             "Could not reset disk quota for partially created workflow %s.",
-            workflow.id_,
+            workflow_id,
         )
 
     try:
@@ -284,8 +291,8 @@ def _compensate_failed_workflow_create(workflow, user):
         logging.exception(
             "Could not recalculate disk quota for user %s after workflow %s "
             "creation failed.",
-            user.id_,
-            workflow.id_,
+            user_id,
+            workflow_id,
         )
 
 
@@ -2445,18 +2452,23 @@ def _recalculate_shared_workspace_quota(workflow, user, workspace_size=None):
     update_users_disk_quota(user, override_policy_checks=True)
 
 
-def _compensate_failed_restart(workflow, retention_rule_states, user):
-    """Make a cloned but unsubmitted restart non-live and restore shared state."""
+def _compensate_failed_restart(workflow, retention_rule_states):
+    """Make a cloned but unsubmitted restart non-live and restore shared state.
+
+    Mark the clone deleted and restore the retention rules in one transaction,
+    unless the clone has started meanwhile or its status cannot be read or
+    stored, in which case it keeps its status and retention rules.
+
+    :return: True if the clone is deleted, False if it has started meanwhile,
+        and None if its status cannot be read or stored.
+    """
+    # Read the identifier without the database, which may be failing.
+    workflow_id = inspect(workflow).identity[0]
     Session.rollback()
     try:
-        # Bypass the mapped status listener: assigning ``workflow.status`` can
-        # commit independently, breaking compensation into partially durable
-        # steps. Keep clone deletion and retention restoration in one unit.
-        Session.query(Workflow).filter(Workflow.id_ == workflow.id_).update(
-            {Workflow.status: RunStatus.deleted}, synchronize_session=False
-        )
+        mark_workflow_deleted(workflow, commit=False)
         for rule in Session.query(WorkspaceRetentionRule).filter_by(
-            workflow_id=workflow.id_
+            workflow_id=workflow_id
         ):
             rule.status = WorkspaceRetentionRuleStatus.inactive
         if retention_rule_states:
@@ -2465,14 +2477,15 @@ def _compensate_failed_restart(workflow, retention_rule_states, user):
             ):
                 rule.status = retention_rule_states[rule.id_]
         Session.commit()
+        return True
+    except WorkflowStatusTransitionError:
+        Session.rollback()
+        logging.info("Restart %s has started, keeping it.", workflow_id)
+        return False
     except Exception:
         Session.rollback()
-        logging.exception("Could not compensate failed restart %s.", workflow.id_)
-    try:
-        _recalculate_shared_workspace_quota(workflow, user)
-    except Exception:
-        Session.rollback()
-        logging.exception("Could not recalculate quota after failed restart.")
+        logging.exception("Could not compensate failed restart %s.", workflow_id)
+        return None
 
 
 def _enforce_restart_spec_constraints(workflow, new_spec, source_root=None):
@@ -2699,6 +2712,7 @@ def _submit_workflow_locked(workflow, user, **parameters):  # noqa: C901
     cloned_restart_workflow = None
     retention_rule_states = None
     restart_completed = False
+    submission_attempted = False
 
     try:
         validation_warnings = []
@@ -2884,7 +2898,17 @@ def _submit_workflow_locked(workflow, user, **parameters):  # noqa: C901
             )
         if cloned_restart_workflow:
             _recalculate_shared_workspace_quota(cloned_restart_workflow, user)
-        publish_workflow_submission(workflow, user.id_, submission_parameters)
+
+        def record_submission_attempt():
+            nonlocal submission_attempted
+            submission_attempted = True
+
+        publish_workflow_submission(
+            workflow,
+            user.id_,
+            submission_parameters,
+            before_publishing=record_submission_attempt,
+        )
         if restart_promotion:
             _complete_restart_specification_promotion(restart_promotion)
             restart_promotion = None
@@ -2922,15 +2946,46 @@ def _submit_workflow_locked(workflow, user, **parameters):  # noqa: C901
     except Exception:
         return _internal_error_response("Unexpected error starting a workflow."), 500
     finally:
+        clone_deleted = True
+        if cloned_restart_workflow and not restart_completed:
+            clone_deleted = _compensate_failed_restart(
+                cloned_restart_workflow, retention_rule_states or {}
+            )
         if restart_promotion:
             try:
-                _rollback_restart_specification(restart_promotion)
+                if clone_deleted or (
+                    clone_deleted is None and not submission_attempted
+                ):
+                    _rollback_restart_specification(restart_promotion)
+                elif clone_deleted is False:
+                    # The restarted run goes on with its replacement.
+                    _complete_restart_specification_promotion(restart_promotion)
+                else:
+                    # The restarted run may go on with its replacement; keep
+                    # the original specification for recovery.
+                    clone_id = inspect(cloned_restart_workflow).identity[0]
+                    backup_path = restart_promotion[1]
+                    if backup_path:
+                        logging.error(
+                            "Restart %s may run with its replacement "
+                            "specification; kept the original one at %s.",
+                            clone_id,
+                            backup_path,
+                        )
+                    else:
+                        logging.error(
+                            "Restart %s may run with its replacement "
+                            "specification; the workspace had no original one.",
+                            clone_id,
+                        )
             except OSError:
                 logging.exception("Could not roll back restart specification.")
         if cloned_restart_workflow and not restart_completed:
-            _compensate_failed_restart(
-                cloned_restart_workflow, retention_rule_states or {}, user
-            )
+            try:
+                _recalculate_shared_workspace_quota(cloned_restart_workflow, user)
+            except Exception:
+                Session.rollback()
+                logging.exception("Could not recalculate quota after failed restart.")
         if staged_restart_directory:
             shutil.rmtree(staged_restart_directory, ignore_errors=True)
 

@@ -9,6 +9,7 @@
 """Test the workflow status changes of REANA-Server."""
 
 import json
+import os
 import threading
 import time
 
@@ -18,8 +19,13 @@ from mock import patch
 from reana_db.models import RunStatus, WorkflowStatusTransitionError
 from reana_db.utils import lock_workflow
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
 
-from reana_server.utils import publish_workflow_submission
+from reana_server.rest.workflows import (
+    _compensate_failed_restart,
+    _compensate_failed_workflow_create,
+)
+from reana_server.utils import mark_workflow_deleted, publish_workflow_submission
 
 
 def _engine(uri=None):
@@ -163,3 +169,93 @@ def test_start_of_a_workflow_deleted_meanwhile_conflicts(
     assert "is already deleted" in res.json["message"]
     assert _stored_status(workflow.id_) == "deleted"
     publisher.publish_workflow_submission.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status", [RunStatus.created, RunStatus.queued, RunStatus.deleted]
+)
+def test_failed_operation_marks_its_workflow_deleted(
+    session, sample_serial_workflow_in_db, status
+):
+    """Mark a workflow as deleted, leaving a deleted one as it is."""
+    workflow = sample_serial_workflow_in_db
+    _store_status(workflow.id_, status)
+    mark_workflow_deleted(workflow)
+    assert _stored_status(workflow.id_) == "deleted"
+
+
+_STARTED_STATUSES = [
+    RunStatus.pending,
+    RunStatus.running,
+    RunStatus.finished,
+    RunStatus.failed,
+    RunStatus.stopped,
+]
+
+
+@pytest.mark.parametrize("status", _STARTED_STATUSES)
+def test_failed_operation_keeps_a_workflow_started_meanwhile(
+    session, user0, sample_serial_workflow_in_db, status
+):
+    """Keep the status and the workspace of a workflow started meanwhile."""
+    workflow = sample_serial_workflow_in_db
+    _store_status(workflow.id_, status)
+    with pytest.raises(WorkflowStatusTransitionError):
+        mark_workflow_deleted(workflow)
+    _compensate_failed_workflow_create(workflow, user0)
+    assert _stored_status(workflow.id_) == status.name
+    assert os.path.isdir(workflow.workspace_path)
+
+
+def test_failed_operation_keeps_the_workspace_until_the_workflow_is_deleted(
+    session, user0, sample_serial_workflow_in_db
+):
+    """Keep the workspace while the status cannot be stored, and retry later."""
+    workflow = sample_serial_workflow_in_db
+    calls = []
+
+    def fail_once_then_lock(workflow):
+        calls.append(workflow)
+        if len(calls) == 1:
+            raise OperationalError("SELECT", {}, Exception("The database is down."))
+        return lock_workflow(workflow)
+
+    with patch(
+        "reana_server.utils.lock_workflow", side_effect=fail_once_then_lock
+    ), patch(
+        "reana_server.rest.workflows.store_workflow_disk_quota"
+    ) as store_disk_usage, patch(
+        "reana_server.rest.workflows.update_users_disk_quota"
+    ) as update_user_disk_usage:
+        _compensate_failed_workflow_create(workflow, user0)
+        assert _stored_status(workflow.id_) == "created"
+        assert os.path.isdir(workflow.workspace_path)
+        store_disk_usage.assert_not_called()
+        update_user_disk_usage.assert_not_called()
+
+        _compensate_failed_workflow_create(workflow, user0)
+    assert _stored_status(workflow.id_) == "deleted"
+    assert not os.path.exists(workflow.workspace_path)
+    store_disk_usage.assert_called_once()
+    update_user_disk_usage.assert_called_once()
+
+
+@pytest.mark.parametrize("status", _STARTED_STATUSES)
+def test_failed_restart_keeps_a_clone_started_meanwhile(
+    session, sample_serial_workflow_in_db, status
+):
+    """Keep a restarted workflow that the scheduler started meanwhile."""
+    workflow = sample_serial_workflow_in_db
+    _store_status(workflow.id_, status)
+    assert _compensate_failed_restart(workflow, {}) is False
+    assert _stored_status(workflow.id_) == status.name
+
+
+def test_failed_restart_marks_a_queued_clone_deleted(
+    session, sample_serial_workflow_in_db
+):
+    """Mark as deleted a restarted workflow queued before its restart failed."""
+    workflow = sample_serial_workflow_in_db
+    _store_status(workflow.id_, RunStatus.queued)
+    assert _compensate_failed_restart(workflow, {}) is True
+    assert _stored_status(workflow.id_) == "deleted"

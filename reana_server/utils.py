@@ -268,9 +268,41 @@ def filter_input_files(workspace: Union[str, pathlib.Path], reana_spec: Dict) ->
     filtered.rmdir()
 
 
-def publish_workflow_submission(workflow, user_id, parameters):
+def mark_workflow_deleted(workflow, commit=True):
+    """Mark as deleted a workflow that a failed operation created.
+
+    Lock the workflow first, so that the change waits for a concurrent change
+    of the same workflow. Mark it only while it is created or queued, as a
+    workflow that has started since belongs to its run, and leave a workflow
+    already deleted as it is.
+
+    :param workflow: Workflow to mark as deleted.
+    :param commit: Whether to commit the change; otherwise the caller commits
+        it together with its own changes.
+    :raises reana_db.models.WorkflowStatusTransitionError: If the workflow has
+        started since.
+    """
+    try:
+        workflow = lock_workflow(workflow)
+        if workflow.status != RunStatus.deleted:
+            change_workflow_status(
+                workflow,
+                RunStatus.deleted,
+                allowed_from=[RunStatus.created, RunStatus.queued],
+            )
+        if commit:
+            Session.commit()
+    except Exception:
+        Session.rollback()
+        raise
+
+
+def publish_workflow_submission(workflow, user_id, parameters, before_publishing=None):
     """Queue a workflow and publish its submission to the scheduler.
 
+    :param before_publishing: Function to call once the workflow is queued,
+        just before publishing its submission, after which the scheduler may
+        start it.
     :raises reana_db.models.WorkflowStatusTransitionError: If the workflow
         cannot be queued from its status, such as when it was deleted meanwhile.
     """
@@ -326,6 +358,8 @@ def publish_workflow_submission(workflow, user_id, parameters):
         workflow_min_job_memory = get_workflow_min_job_memory(complexity)
         validate_job_memory_limits(complexity)
 
+    if before_publishing:
+        before_publishing()
     current_workflow_submission_publisher.publish_workflow_submission(
         user_id=str(user_id),
         workflow_id_or_name=str(workflow.id_),

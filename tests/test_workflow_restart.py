@@ -11,14 +11,19 @@ import json
 import os
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import yaml
 from flask import url_for
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
 
 from reana_commons.specification import load_reana_spec
 from reana_db.models import RunStatus, Workflow
+from reana_db.utils import lock_workflow
+
+from reana_server.utils import publish_workflow_submission
 
 
 @pytest.fixture
@@ -331,6 +336,122 @@ def test_replacement_restart_keeps_overrides_out_of_workspace_yaml(
     assert cloned.reana_specification["inputs"]["parameters"] == {"events": 500}
     assert submitted["operational_options"] == {"--target": "result"}
     assert (directory / "reana.yaml").read_bytes() == replacement
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_failed_replacement_restart_resolves_specification_after_compensation(
+    app, session, user0, auth_headers, restart_workspace, started
+):
+    """Keep the replacement for a restarted run that started, else restore it."""
+    workflow, directory, publish = restart_workspace
+    raw = write_sources(directory, "cwl")
+    original = (directory / "reana.yaml").read_bytes()
+    replacement = yaml.safe_dump(raw, default_flow_style=True).encode()
+    assert replacement != original
+
+    def fail_to_publish(clone, *args, before_publishing):
+        before_publishing()
+        if started:
+            # The scheduler started the restarted run before the error.
+            engine = create_engine(app.config["SQLALCHEMY_DATABASE_URI"])
+            try:
+                with engine.begin() as connection:
+                    connection.execute(
+                        text(
+                            "UPDATE __reana.workflow SET status = 'running'"
+                            " WHERE id_ = :id"
+                        ),
+                        {"id": str(clone.id_)},
+                    )
+            finally:
+                engine.dispose()
+        raise RuntimeError("The scheduler cannot be reached.")
+
+    publish.side_effect = fail_to_publish
+    with app.test_client() as client:
+        response = client.post(
+            url_for(
+                "workflows.restart_workflow", workflow_id_or_name=str(workflow.id_)
+            ),
+            headers=auth_headers(user0),
+            data={"replacement": (BytesIO(replacement), "replacement.yaml")},
+        )
+    assert response.status_code == 500
+    clone_id = publish.call_args.args[0].id_
+    session.expire_all()
+    clone = session.query(Workflow).filter_by(id_=clone_id).one()
+    if started:
+        assert clone.status == RunStatus.running
+        assert (directory / "reana.yaml").read_bytes() == replacement
+    else:
+        assert clone.status == RunStatus.deleted
+        assert (directory / "reana.yaml").read_bytes() == original
+    assert not list(directory.glob(".reana-backup-*"))
+
+
+@pytest.mark.parametrize(
+    "submitted,had_original", [(False, True), (True, True), (True, False)]
+)
+def test_failed_replacement_restart_with_unknown_clone_status(
+    app,
+    session,
+    user0,
+    auth_headers,
+    restart_workspace,
+    caplog,
+    submitted,
+    had_original,
+):
+    """Restore the original unless the restarted run may have been submitted."""
+    workflow, directory, _publish = restart_workspace
+    raw = write_sources(directory, "cwl")
+    original = (directory / "reana.yaml").read_bytes()
+    if not had_original:
+        (directory / "reana.yaml").unlink()
+    replacement = yaml.safe_dump(raw, default_flow_style=True).encode()
+    locks = []
+
+    def lock(clone):
+        # Queue a submitted restart, then fail every lock of the database.
+        locks.append(clone)
+        if submitted and len(locks) == 1:
+            return lock_workflow(clone)
+        raise OperationalError("SELECT", {}, Exception("The database is down."))
+
+    publisher = Mock()
+    publisher.publish_workflow_submission.side_effect = RuntimeError(
+        "The scheduler cannot be reached."
+    )
+    with app.test_client() as client, patch(
+        "reana_server.rest.workflows.publish_workflow_submission",
+        publish_workflow_submission,
+    ), patch(
+        "reana_server.utils.current_workflow_submission_publisher", publisher
+    ), patch(
+        "reana_server.utils.lock_workflow", side_effect=lock
+    ):
+        response = client.post(
+            url_for(
+                "workflows.restart_workflow", workflow_id_or_name=str(workflow.id_)
+            ),
+            headers=auth_headers(user0),
+            data={"replacement": (BytesIO(replacement), "replacement.yaml")},
+        )
+    assert response.status_code == 500
+    backups = list(directory.glob(".reana-backup-*"))
+    if not submitted:
+        publisher.publish_workflow_submission.assert_not_called()
+        assert (directory / "reana.yaml").read_bytes() == original
+        assert not backups
+        return
+    publisher.publish_workflow_submission.assert_called_once()
+    assert (directory / "reana.yaml").read_bytes() == replacement
+    if had_original:
+        assert [backup.read_bytes() for backup in backups] == [original]
+        assert "kept the original one at" in caplog.text
+    else:
+        assert not backups
+        assert "the workspace had no original one" in caplog.text
 
 
 @pytest.mark.parametrize(

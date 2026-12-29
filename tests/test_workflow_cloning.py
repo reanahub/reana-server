@@ -115,7 +115,7 @@ def test_failed_restart_compensation_rolls_back_as_one_transaction(
     with patch.object(
         session, "query", side_effect=fail_after_bulk_status_update
     ), patch("reana_server.rest.workflows._recalculate_shared_workspace_quota"):
-        _compensate_failed_restart(clone, prior_rule_states, user0)
+        assert _compensate_failed_restart(clone, prior_rule_states) is None
 
     session.expire_all()
     persisted_clone = session.query(Workflow).filter_by(id_=clone_id).one()
