@@ -48,11 +48,14 @@ from reana_db.models import (
     User,
     UserResource,
     Workflow,
+    WorkflowStatusTransitionError,
     Resource,
 )
 from reana_db.utils import (
+    change_workflow_status,
     get_current_quota_period_start_at,
     get_default_quota_resource,
+    lock_workflow,
 )
 from sqlalchemy.exc import (
     IntegrityError,
@@ -266,7 +269,11 @@ def filter_input_files(workspace: Union[str, pathlib.Path], reana_spec: Dict) ->
 
 
 def publish_workflow_submission(workflow, user_id, parameters):
-    """Publish workflow submission."""
+    """Queue a workflow and publish its submission to the scheduler.
+
+    :raises reana_db.models.WorkflowStatusTransitionError: If the workflow
+        cannot be queued from its status, such as when it was deleted meanwhile.
+    """
     from reana_server.status import NodesStatus
 
     scheduling_policy = REANA_WORKFLOW_SCHEDULING_POLICY
@@ -288,9 +295,23 @@ def publish_workflow_submission(workflow, user_id, parameters):
                 f"Compute backends {disabled} are not enabled on this REANA "
                 f"cluster. Enabled compute backends: {SUPPORTED_COMPUTE_BACKENDS}."
             )
-    workflow.compute_backends = compute_backends
-    Workflow.update_workflow_status(Session, workflow.id_, RunStatus.queued)
-    Session.commit()
+    # Queue the workflow under its lock, so that a concurrent deletion either
+    # waits for the queueing or makes it fail.
+    try:
+        workflow = lock_workflow(workflow)
+        try:
+            change_workflow_status(workflow, RunStatus.queued)
+        except WorkflowStatusTransitionError as error:
+            raise WorkflowStatusTransitionError(
+                "Workflow {} is already {} and cannot be started again.".format(
+                    workflow.get_full_workflow_name(), workflow.status.name
+                )
+            ) from error
+        workflow.compute_backends = compute_backends
+        Session.commit()
+    except Exception:
+        Session.rollback()
+        raise
 
     uses_dask = workflow_uses_dask(workflow.reana_specification)
 

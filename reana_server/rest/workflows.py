@@ -68,6 +68,7 @@ from reana_db.models import (
     ResourceType,
     Workflow,
     WorkflowResource,
+    WorkflowStatusTransitionError,
     WorkspaceRetentionRule,
     WorkspaceRetentionRuleStatus,
 )
@@ -2913,6 +2914,11 @@ def _submit_workflow_locked(workflow, user, **parameters):  # noqa: C901
     except ValueError as e:
         logging.info("Invalid workflow start request: %s", e)
         return {"message": str(e)}, 400
+    except WorkflowStatusTransitionError as e:
+        # The workflow changed its status, such as by being deleted, after the
+        # checks above.
+        logging.info("Workflow start conflict: %s", e)
+        return {"message": str(e)}, 409
     except Exception:
         return _internal_error_response("Unexpected error starting a workflow."), 500
     finally:
