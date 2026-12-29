@@ -332,8 +332,17 @@ def launch(user, url, name="", parameters="{}", specification=None):
                 shutil.rmtree(workflow.workspace_path, ignore_errors=True)
                 raise
 
-            store_workflow_disk_quota(workflow, bytes_to_sum=disk_usage)
-            update_users_disk_quota(user, bytes_to_sum=disk_usage)
+            # Update the workflow and user disk usage together, so that a
+            # concurrent recalculation of the user usage counts the files once.
+            try:
+                store_workflow_disk_quota(
+                    workflow, bytes_to_sum=disk_usage, commit=False
+                )
+                update_users_disk_quota(user, bytes_to_sum=disk_usage, commit=False)
+                Session.commit()
+            except Exception:
+                Session.rollback()
+                raise
 
             parameters = {"input_parameters": input_parameters}
             publish_workflow_submission(workflow, user.id_, parameters)

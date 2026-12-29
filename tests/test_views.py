@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 import stat
+import threading
 import zipfile
 import yaml
 from concurrent.futures import ThreadPoolExecutor
@@ -29,7 +30,7 @@ from uuid import uuid4
 import pytest
 import requests
 from bravado.requests_client import RequestsClient
-from flask import Flask, url_for
+from flask import Flask, current_app, url_for
 from mock import Mock, patch
 from werkzeug.test import EnvironBuilder
 from reana_commons.config import (
@@ -59,6 +60,9 @@ from reana_commons.errors import (
     REANAValidationError,
 )
 from reana_commons.k8s.secrets import UserSecrets, Secret
+from reana_db.database import Session
+from reana_db.utils import store_workflow_disk_quota, update_users_disk_quota
+from sqlalchemy import create_engine, text
 
 from reana_server.workspace_mutations import (
     WorkspaceMutationConflict,
@@ -401,10 +405,10 @@ def test_create_workflow(
                 stat.S_IMODE(os.stat(seeded_support_file).st_mode) == expected_file_mode
             )
             store_workflow_quota_mock.assert_called_once_with(
-                sample_serial_workflow_in_db, bytes_to_sum=bundle_bytes
+                sample_serial_workflow_in_db, bytes_to_sum=bundle_bytes, commit=False
             )
             update_call = _quota_call_for_user(update_user_quota_mock, user0)
-            assert update_call.kwargs == {"bytes_to_sum": bundle_bytes}
+            assert update_call.kwargs == {"bytes_to_sum": bundle_bytes, "commit": False}
             # No staging bundle is left behind under the shared volume.
             staging = os.path.join(str(tmp_path), "validation-tmp")
             assert not os.path.isdir(staging) or not os.listdir(staging)
@@ -660,12 +664,18 @@ def test_raw_bundle_create_failure_compensates_workspace_and_quota(
         assert not os.path.exists(sample_serial_workflow_in_db.workspace_path)
 
         bundle_bytes = len(SERIAL_REANA_YAML.encode())
-        assert store_mock.call_args_list[0].kwargs == {"bytes_to_sum": bundle_bytes}
+        assert store_mock.call_args_list[0].kwargs == {
+            "bytes_to_sum": bundle_bytes,
+            "commit": False,
+        }
         assert store_mock.call_args_list[1].kwargs == {
             "bytes_to_sum": None,
             "override_policy_checks": True,
         }
-        assert update_mock.call_args_list[0].kwargs == {"bytes_to_sum": bundle_bytes}
+        assert update_mock.call_args_list[0].kwargs == {
+            "bytes_to_sum": bundle_bytes,
+            "commit": False,
+        }
         assert update_mock.call_args_list[1].kwargs == {"override_policy_checks": True}
 
         # A retried compensating action converges on the same state.
@@ -844,9 +854,225 @@ def test_create_workflow_gitlab_accounts_disk_quota(
                 content_type="application/json",
             )
     assert res.status_code == 200
-    store_mock.assert_called_once_with(sample_serial_workflow_in_db, bytes_to_sum=123)
+    store_mock.assert_called_once_with(
+        sample_serial_workflow_in_db, bytes_to_sum=123, commit=False
+    )
     update_call = _quota_call_for_user(update_mock, user0)
-    assert update_call.kwargs == {"bytes_to_sum": 123}
+    assert update_call.kwargs == {"bytes_to_sum": 123, "commit": False}
+
+
+def _stored_disk_usage(workflow):
+    """Return the committed disk usage of a workflow and of its owner."""
+    engine = create_engine(current_app.config["SQLALCHEMY_DATABASE_URI"])
+    try:
+        with engine.connect() as connection:
+            workflow_usage = connection.execute(
+                text(
+                    "SELECT wr.quota_used FROM __reana.workflow_resource wr"
+                    " JOIN __reana.resource r ON r.id_ = wr.resource_id"
+                    " WHERE wr.workflow_id = :workflow AND r.type_ = 'disk'"
+                ),
+                {"workflow": str(workflow.id_)},
+            ).scalar()
+            user_usage = connection.execute(
+                text(
+                    "SELECT ur.quota_used FROM __reana.user_resource ur"
+                    " JOIN __reana.resource r ON r.id_ = ur.resource_id"
+                    " WHERE ur.user_id = :user AND r.type_ = 'disk'"
+                ),
+                {"user": str(workflow.owner_id)},
+            ).scalar()
+    finally:
+        engine.dispose()
+    return workflow_usage or 0, user_usage or 0
+
+
+def _assert_disk_usage_rows_released(workflow):
+    """Check that no open transaction holds the disk usage rows of a workflow."""
+    engine = create_engine(current_app.config["SQLALCHEMY_DATABASE_URI"])
+    try:
+        with engine.begin() as connection:
+            for table, column, value in (
+                ("workflow_resource", "workflow_id", workflow.id_),
+                ("user_resource", "user_id", workflow.owner_id),
+            ):
+                connection.execute(
+                    text(
+                        f"SELECT 1 FROM __reana.{table} WHERE {column} = :id"
+                        " FOR UPDATE NOWAIT"
+                    ),
+                    {"id": str(value)},
+                )
+    finally:
+        engine.dispose()
+
+
+_DISK_QUOTA_UPDATES = patch(
+    "reana_db.utils.WORKFLOW_TERMINATION_QUOTA_UPDATE_POLICY", ["disk"]
+)
+"""Enable the disk usage updates, which tests skip by default."""
+
+
+@_DISK_QUOTA_UPDATES
+def test_create_workflow_gitlab_stores_disk_usage_together(
+    app,
+    session,
+    user0,
+    auth_headers,
+    sample_serial_workflow_in_db,
+    monkeypatch,
+    tmp_path,
+):
+    """Store neither disk usage of a GitLab create when the user usage fails."""
+    workflow = sample_serial_workflow_in_db
+    monkeypatch.setattr("reana_server.rest.workflows.uuid.uuid4", lambda: workflow.id_)
+    monkeypatch.setattr(
+        "reana_server.rest.workflows.build_workspace_path",
+        lambda *_args: workflow.workspace_path,
+    )
+    rwc_client = Mock()
+    rwc_client.api.create_workflow.return_value.result.return_value = (
+        {"workflow_id": str(workflow.id_), "workflow_name": workflow.name},
+        Mock(status_code=200),
+    )
+    # Start from a stored usage, to which the creation adds its size.
+    store_workflow_disk_quota(workflow, disk_bytes=0, override_policy_checks=True)
+    _spec, patches = _gitlab_create_patches(rwc_client, tmp_path)
+    with app.test_client() as client:
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[
+            5
+        ], patches[6], patches[7], patches[8], patch(
+            "reana_server.rest.workflows.publish_workflow_submission"
+        ) as publish_mock, patch(
+            "reana_server.rest.workflows.update_users_disk_quota",
+            side_effect=RuntimeError("The user usage cannot be updated."),
+        ):
+            res = client.post(
+                url_for("workflows.create_workflow"),
+                headers=auth_headers(user0),
+                data=json.dumps({"object_kind": "push"}),
+                content_type="application/json",
+            )
+    assert res.status_code == 500
+    _assert_disk_usage_rows_released(workflow)
+    assert _stored_disk_usage(workflow) == (0, 0)
+    publish_mock.assert_not_called()
+
+
+@_DISK_QUOTA_UPDATES
+def test_launch_stores_disk_usage_together(
+    app, session, user0, auth_headers, sample_serial_workflow_in_db, tmp_path
+):
+    """Store neither disk usage of a launch when the user usage fails."""
+    workflow = sample_serial_workflow_in_db
+    source = tmp_path / "launch-source"
+    source.mkdir()
+    (source / "reana.yaml").write_text(SERIAL_REANA_YAML)
+    fetcher = Mock()
+    fetcher.workflow_spec_path.return_value = str(source / "reana.yaml")
+    fetcher.generate_workflow_name.return_value = "launched"
+    rwc_client = Mock()
+    rwc_client.api.create_workflow.return_value.result.return_value = (
+        {"workflow_id": str(workflow.id_), "workflow_name": workflow.name},
+        Mock(status_code=201),
+    )
+    shutil.rmtree(workflow.workspace_path)
+    # Start from a stored usage, to which the launch adds its size.
+    store_workflow_disk_quota(workflow, disk_bytes=0, override_policy_checks=True)
+    with app.test_client() as client, patch(
+        "reana_server.rest.launch.uuid.uuid4", return_value=workflow.id_
+    ), patch(
+        "reana_server.rest.launch.build_workspace_path",
+        return_value=workflow.workspace_path,
+    ), patch(
+        "reana_server.rest.launch.get_fetched_workflows_dir", return_value=str(source)
+    ), patch(
+        "reana_server.rest.launch.get_fetcher", return_value=fetcher
+    ), patch(
+        "reana_server.rest.launch.current_rwc_api_client", rwc_client
+    ), patch(
+        "reana_server.rest.launch.prevent_disk_quota_excess"
+    ), patch(
+        "reana_server.rest.launch.publish_workflow_submission"
+    ) as publish_mock, patch(
+        "reana_server.rest.launch.update_users_disk_quota",
+        side_effect=RuntimeError("The user usage cannot be updated."),
+    ):
+        res = client.post(
+            url_for("launch.launch"),
+            headers=auth_headers(user0),
+            json={"url": "https://example.org/workflow.zip"},
+        )
+    assert res.status_code == 500
+    _assert_disk_usage_rows_released(workflow)
+    assert _stored_disk_usage(workflow) == (0, 0)
+    publish_mock.assert_not_called()
+
+
+@_DISK_QUOTA_UPDATES
+def test_raw_bundle_create_is_counted_once_despite_a_user_usage_recalculation(
+    app,
+    session,
+    user0,
+    auth_headers,
+    sample_serial_workflow_in_db,
+    monkeypatch,
+    tmp_path,
+):
+    """Count a created workflow once when the user usage is recalculated meanwhile."""
+    workflow = sample_serial_workflow_in_db
+    monkeypatch.setattr("reana_server.rest.workflows.uuid.uuid4", lambda: workflow.id_)
+    monkeypatch.setattr(
+        "reana_server.rest.workflows.build_workspace_path",
+        lambda *_args: workflow.workspace_path,
+    )
+    monkeypatch.setattr("reana_server.rest.workflows.SHARED_VOLUME_PATH", str(tmp_path))
+    rwc_client = Mock()
+    rwc_client.api.create_workflow.return_value.result.return_value = (
+        {"workflow_id": str(workflow.id_), "workflow_name": workflow.name},
+        Mock(status_code=201),
+    )
+    # Start from a stored usage, to which the creation adds its size.
+    store_workflow_disk_quota(workflow, disk_bytes=0, override_policy_checks=True)
+    user_id = workflow.owner_id
+    recalculated_first = []
+
+    def recalculate():
+        # Run in a session of its own, as a concurrent request would.
+        try:
+            user = Session.query(User).filter(User.id_ == user_id).one()
+            update_users_disk_quota(user=user, override_policy_checks=True)
+        finally:
+            Session.remove()
+
+    def recalculate_then_update(*args, **kwargs):
+        thread = threading.Thread(target=recalculate)
+        thread.start()
+        thread.join(10)
+        recalculated_first.append(not thread.is_alive())
+        return update_users_disk_quota(*args, **kwargs)
+
+    with app.test_client() as client, patch(
+        "reana_server.rest.workflows.current_rwc_api_client", rwc_client
+    ), patch("reana_server.rest.workflows.prevent_disk_quota_excess"), patch(
+        "reana_server.rest.workflows.update_users_disk_quota",
+        side_effect=recalculate_then_update,
+    ), patch(
+        "threading.excepthook",
+        side_effect=lambda args: recalculated_first.append(False),
+    ):
+        res = client.post(
+            url_for("workflows.create_workflow"),
+            headers=auth_headers(user0),
+            query_string={"workflow_name": "counted-once"},
+            data=_serial_bundle(),
+            content_type="multipart/form-data",
+        )
+    assert res.status_code == 201
+    # The recalculation ended, without errors, before the user usage update.
+    assert recalculated_first == [True]
+    bundle_bytes = len(SERIAL_REANA_YAML.encode())
+    assert _stored_disk_usage(workflow) == (bundle_bytes, bundle_bytes)
 
 
 def test_create_workflow_gitlab_quota_excess_rolls_back(

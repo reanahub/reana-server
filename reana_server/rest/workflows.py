@@ -1459,8 +1459,18 @@ def create_workflow(user):  # noqa
                     _compensate_failed_workflow_create(workflow, user)
                     raise
                 Session.commit()
-                store_workflow_disk_quota(workflow, bytes_to_sum=seed_bytes)
-                update_users_disk_quota(user, bytes_to_sum=seed_bytes)
+                # Update the workflow and user disk usage together, so that a
+                # concurrent recalculation of the user usage counts the files
+                # once.
+                try:
+                    store_workflow_disk_quota(
+                        workflow, bytes_to_sum=seed_bytes, commit=False
+                    )
+                    update_users_disk_quota(user, bytes_to_sum=seed_bytes, commit=False)
+                    Session.commit()
+                except Exception:
+                    Session.rollback()
+                    raise
 
                 parameters = request.json
                 publish_workflow_submission(workflow, user.id_, parameters)
@@ -1476,8 +1486,16 @@ def create_workflow(user):  # noqa
                             "The uploaded workflow bundle changed while its "
                             "workspace was seeded."
                         )
-                    store_workflow_disk_quota(workflow, bytes_to_sum=bundle_bytes)
-                    update_users_disk_quota(user, bytes_to_sum=bundle_bytes)
+                    # Update the workflow and user disk usage together, so that
+                    # a concurrent recalculation of the user usage counts the
+                    # files once.
+                    store_workflow_disk_quota(
+                        workflow, bytes_to_sum=bundle_bytes, commit=False
+                    )
+                    update_users_disk_quota(
+                        user, bytes_to_sum=bundle_bytes, commit=False
+                    )
+                    Session.commit()
                 except Exception:
                     _compensate_failed_workflow_create(workflow, user)
                     raise
