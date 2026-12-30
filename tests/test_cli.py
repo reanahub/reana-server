@@ -11,6 +11,7 @@
 import csv
 import datetime
 import io
+import logging
 import pathlib
 import uuid
 from unittest.mock import ANY, MagicMock, Mock, patch
@@ -417,6 +418,297 @@ def test_link_user_identity_rejects_identity_conflict(app, session):
     assert "already linked to another user" in result.output
     session.refresh(target)
     assert target.idp_subject is None
+
+
+def _identity_link_args(email, issuer, subject, *, force=False, dry_run=False):
+    """Build an admin identity-link invocation."""
+    args = [
+        "link-user-identity",
+        "--email",
+        email,
+        "--idp-issuer",
+        issuer,
+        "--idp-subject",
+        subject,
+    ]
+    if force:
+        args.append("--force")
+    if dry_run:
+        args.append("--dry-run")
+    return args
+
+
+def _identity_audit_records(caplog):
+    """Select successful identity changes from other application logs."""
+    return [r for r in caplog.records if "Changed OIDC identity" in r.getMessage()]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("change", ["issuer", "subject"])
+def test_link_user_identity_force_relinks_existing_account(
+    app, session, caplog, dry_run, change
+):
+    """Explicit replacement keeps the same account and reports both identities."""
+    old_issuer = "https://old.example.org/realms/reana"
+    old_subject = "original-subject"
+    new_issuer = (
+        "https://new.example.org/realms/reana" if change == "issuer" else old_issuer
+    )
+    new_subject = "replacement-subject" if change == "subject" else old_subject
+    user = User(
+        email="relink-user@example.org",
+        idp_issuer=old_issuer,
+        idp_subject=old_subject,
+        full_name="Existing User",
+        username="existing-user",
+    )
+    session.add(user)
+    session.commit()
+    account = (user.id_, user.email, user.full_name, user.username)
+    count = session.query(User).count()
+    caplog.set_level(logging.INFO)
+
+    result = CliRunner().invoke(
+        reana_admin,
+        _identity_link_args(
+            user.email,
+            new_issuer,
+            new_subject,
+            force=True,
+            dry_run=dry_run,
+        ),
+    )
+
+    assert result.exit_code == 0, result.output
+    session.refresh(user)
+    assert (user.id_, user.email, user.full_name, user.username) == account
+    assert session.query(User).count() == count
+    assert (user.idp_issuer, user.idp_subject) == (
+        (old_issuer, old_subject) if dry_run else (new_issuer, new_subject)
+    )
+    for value in (old_issuer, old_subject, new_issuer, new_subject):
+        assert value in result.output
+    records = _identity_audit_records(caplog)
+    if dry_run:
+        assert "Would relink" in result.output
+        assert records == []
+    else:
+        assert "Relinked" in result.output
+        assert len(records) == 1
+        for value in (
+            str(user.id_),
+            user.email,
+            old_issuer,
+            old_subject,
+            new_issuer,
+            new_subject,
+        ):
+            assert value in records[0].getMessage()
+
+
+def test_link_user_identity_still_requires_force(app, session, caplog):
+    """Existing links remain protected when the override is omitted."""
+    user = User(
+        email="protected-link@example.org",
+        idp_issuer="https://old.example.org",
+        idp_subject="original",
+    )
+    session.add(user)
+    session.commit()
+    caplog.set_level(logging.INFO)
+
+    result = CliRunner().invoke(
+        reana_admin,
+        _identity_link_args(user.email, "https://new.example.org", "original"),
+    )
+
+    assert result.exit_code == 1
+    assert "already linked to a different OIDC identity" in result.output
+    session.refresh(user)
+    assert (user.idp_issuer, user.idp_subject) == (
+        "https://old.example.org",
+        "original",
+    )
+    assert _identity_audit_records(caplog) == []
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_link_user_identity_force_rejects_identity_conflict(
+    app, session, caplog, dry_run
+):
+    """Force and dry-run cannot claim another account's identity."""
+    issuer = "https://new.example.org"
+    owner = User(
+        email="actual-owner@example.org", idp_issuer=issuer, idp_subject="owned"
+    )
+    target = User(
+        email="force-target@example.org",
+        idp_issuer="https://old.example.org",
+        idp_subject="original",
+    )
+    session.add_all([owner, target])
+    session.commit()
+    caplog.set_level(logging.INFO)
+
+    result = CliRunner().invoke(
+        reana_admin,
+        _identity_link_args(target.email, issuer, "owned", force=True, dry_run=dry_run),
+    )
+
+    assert result.exit_code == 1
+    assert "already linked to another user" in result.output
+    session.refresh(target)
+    session.refresh(owner)
+    assert (target.idp_issuer, target.idp_subject) == (
+        "https://old.example.org",
+        "original",
+    )
+    assert (owner.idp_issuer, owner.idp_subject) == (issuer, "owned")
+    assert _identity_audit_records(caplog) == []
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_link_user_identity_identical_link_is_unchanged(app, session, caplog, force):
+    """Repeating an identical link does not invent an identity-change audit."""
+    user = User(
+        email="same-link@example.org",
+        idp_issuer="https://issuer.example.org",
+        idp_subject="same",
+    )
+    session.add(user)
+    session.commit()
+    caplog.set_level(logging.INFO)
+
+    result = CliRunner().invoke(
+        reana_admin,
+        _identity_link_args(user.email, user.idp_issuer, user.idp_subject, force=force),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "already linked" in result.output
+    session.refresh(user)
+    assert (user.idp_issuer, user.idp_subject) == ("https://issuer.example.org", "same")
+    assert _identity_audit_records(caplog) == []
+
+
+def test_link_user_identity_force_does_not_create_missing_user(app, session, caplog):
+    """Re-linking is restricted to an existing REANA account."""
+    caplog.set_level(logging.INFO)
+    result = CliRunner().invoke(
+        reana_admin,
+        _identity_link_args(
+            "missing-user@example.org",
+            "https://issuer.example.org",
+            "subject",
+            force=True,
+        ),
+    )
+    assert result.exit_code == 1
+    assert "No REANA user exists" in result.output
+    assert (
+        session.query(User).filter_by(email="missing-user@example.org").one_or_none()
+        is None
+    )
+    assert _identity_audit_records(caplog) == []
+
+
+def test_link_user_identity_force_rolls_back_failed_commit(app, session, caplog):
+    """A failed commit leaves the original identity and no success audit."""
+    user = User(
+        email="failed-relink@example.org",
+        idp_issuer="https://old.example.org",
+        idp_subject="original",
+    )
+    session.add(user)
+    session.commit()
+    caplog.set_level(logging.INFO)
+    with patch(
+        "reana_server.reana_admin.cli.Session.commit",
+        side_effect=RuntimeError("database unavailable"),
+    ):
+        result = CliRunner().invoke(
+            reana_admin,
+            _identity_link_args(
+                user.email, "https://new.example.org", "original", force=True
+            ),
+        )
+    assert result.exit_code == 1
+    assert "database unavailable" in result.output
+    session.refresh(user)
+    assert (user.idp_issuer, user.idp_subject) == (
+        "https://old.example.org",
+        "original",
+    )
+    assert _identity_audit_records(caplog) == []
+
+
+def test_link_user_identity_force_rolls_back_identity_constraint(app, session, caplog):
+    """The database also rejects a conflicting identity missed by the lookup."""
+    owner = User(
+        email="constraint-owner@example.org",
+        idp_issuer="https://new.example.org",
+        idp_subject="owned",
+    )
+    target = User(
+        email="constraint-target@example.org",
+        idp_issuer="https://old.example.org",
+        idp_subject="original",
+    )
+    session.add_all([owner, target])
+    session.commit()
+    caplog.set_level(logging.INFO)
+    with patch(
+        "reana_server.auth.provision.get_user_by_idp_identity", return_value=None
+    ):
+        result = CliRunner().invoke(
+            reana_admin,
+            _identity_link_args(
+                target.email, owner.idp_issuer, owner.idp_subject, force=True
+            ),
+        )
+    assert result.exit_code == 1
+    session.refresh(target)
+    session.refresh(owner)
+    assert (target.idp_issuer, target.idp_subject) == (
+        "https://old.example.org",
+        "original",
+    )
+    assert (owner.idp_issuer, owner.idp_subject) == ("https://new.example.org", "owned")
+    assert _identity_audit_records(caplog) == []
+
+
+def test_create_admin_user_still_refuses_different_identity(app, session):
+    """Bootstrap does not gain the explicit re-link command's override."""
+    user = User(
+        email="protected-admin@example.org",
+        idp_issuer="https://old.example.org",
+        idp_subject="original",
+    )
+    session.add(user)
+    session.commit()
+
+    result = CliRunner().invoke(
+        reana_admin,
+        [
+            "create-admin-user",
+            "--id",
+            str(user.id_),
+            "--email",
+            user.email,
+            "--idp-issuer",
+            "https://new.example.org",
+            "--idp-subject",
+            "original",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "already linked to a different OIDC identity" in result.output
+    session.refresh(user)
+    assert (user.idp_issuer, user.idp_subject) == (
+        "https://old.example.org",
+        "original",
+    )
 
 
 def test_gitlab_webhook_revoke_deauthorizes_but_keeps_secret(app, session):
@@ -1808,3 +2100,40 @@ def test_quota_set_default_limits_for_user_with_custom_limits(user0, session):
     )
 
     assert "There are no users without quota limits." in result.output
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("length", [255, 256])
+@pytest.mark.parametrize("field", ["issuer", "subject"])
+def test_link_user_identity_force_enforces_identity_length(
+    app, session, caplog, dry_run, length, field
+):
+    """Preview and apply enforce the same storage limit without truncation."""
+    old = ("https://old.example.org", "original")
+    user = User(email="length-check@example.org", idp_issuer=old[0], idp_subject=old[1])
+    session.add(user)
+    session.commit()
+    prefix = "https://new.example.org/"
+    issuer = prefix + "x" * (length - len(prefix)) if field == "issuer" else prefix
+    subject = "s" * length if field == "subject" else "replacement"
+    caplog.set_level(logging.INFO)
+    result = CliRunner().invoke(
+        reana_admin,
+        _identity_link_args(user.email, issuer, subject, force=True, dry_run=dry_run),
+    )
+    session.refresh(user)
+    if length > 255:
+        assert result.exit_code == 1, result.output
+        assert (
+            f"OIDC {field} exceeds the maximum allowed length of 255 characters."
+            in result.output
+        )
+        assert (user.idp_issuer, user.idp_subject) == old
+        assert _identity_audit_records(caplog) == []
+        assert "Would relink" not in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        assert (user.idp_issuer, user.idp_subject) == (
+            old if dry_run else (issuer, subject)
+        )
+        assert len(_identity_audit_records(caplog)) == (0 if dry_run else 1)
