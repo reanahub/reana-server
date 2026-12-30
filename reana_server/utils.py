@@ -57,6 +57,7 @@ from reana_db.utils import (
     get_default_quota_resource,
     lock_workflow,
 )
+from sqlalchemy import inspect
 from sqlalchemy.exc import (
     IntegrityError,
     InvalidRequestError,
@@ -674,7 +675,16 @@ def ensure_dask_service(workflow: Workflow) -> bool:
 
 
 def clone_workflow(workflow, reana_spec, restart_type, validate_spec=True):
-    """Create a copy of workflow in DB for restarting."""
+    """Create a copy of workflow in DB for restarting.
+
+    Lock the restarted workflow until its copy is stored, so that a concurrent
+    deletion either waits for the copy, and keeps the workspace they share, or
+    makes the restart fail.
+
+    :raises reana_db.models.WorkflowStatusTransitionError: If the workflow
+        cannot be restarted any more, such as when it was deleted meanwhile.
+    """
+    workflow_id = inspect(workflow).identity[0]
     reana_specification = reana_spec or workflow.reana_specification
     if validate_spec:
         validate_loaded_spec(reana_specification)
@@ -696,6 +706,16 @@ def clone_workflow(workflow, reana_spec, restart_type, validate_spec=True):
         )
         if workflow_uses_dask(reana_specification):
             cloned_workflow.services.append(build_dask_service(cloned_workflow))
+        # The legacy status listener in reana-db commits during workflow
+        # construction. Lock the parent afterwards to keep it locked until
+        # the clone is stored.
+        workflow = lock_workflow(workflow)
+        if workflow.status not in (RunStatus.finished, RunStatus.failed):
+            raise WorkflowStatusTransitionError(
+                "Workflow {} is already {} and cannot be restarted.".format(
+                    workflow.get_full_workflow_name(), workflow.status.name
+                )
+            )
         Session.add(cloned_workflow)
         workflow.inactivate_workspace_retention_rules(commit=False)
         cloned_workflow.set_workspace_retention_rules(retention_rules, commit=False)
@@ -705,7 +725,7 @@ def clone_workflow(workflow, reana_spec, restart_type, validate_spec=True):
         Session.rollback()
         message = "Database connection failed, please retry."
         logging.error(
-            f"Error while creating a restart of workflow {workflow.id_}: "
+            f"Error while creating a restart of workflow {workflow_id}: "
             f"{message}\n{e}",
             exc_info=True,
         )

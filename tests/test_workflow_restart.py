@@ -411,11 +411,14 @@ def test_failed_replacement_restart_with_unknown_clone_status(
     replacement = yaml.safe_dump(raw, default_flow_style=True).encode()
     locks = []
 
-    def lock(clone):
+    def lock(locked_workflow):
+        if locked_workflow.id_ == workflow.id_:
+            # Let the restart lock the restarted workflow while copying it.
+            return lock_workflow(locked_workflow)
         # Queue a submitted restart, then fail every lock of the database.
-        locks.append(clone)
+        locks.append(locked_workflow)
         if submitted and len(locks) == 1:
-            return lock_workflow(clone)
+            return lock_workflow(locked_workflow)
         raise OperationalError("SELECT", {}, Exception("The database is down."))
 
     publisher = Mock()
@@ -452,6 +455,36 @@ def test_failed_replacement_restart_with_unknown_clone_status(
     else:
         assert not backups
         assert "the workspace had no original one" in caplog.text
+
+
+def test_restart_of_a_workflow_deleted_meanwhile_answers_409(
+    app, session, user0, auth_headers, restart_workspace
+):
+    """Refuse a restart whose workflow a deletion marked after the first checks."""
+    workflow, _directory, publish = restart_workspace
+    count = session.query(Workflow).count()
+
+    def delete_then_lock(locked_workflow):
+        engine = create_engine(app.config["SQLALCHEMY_DATABASE_URI"])
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "UPDATE __reana.workflow SET status = 'deleted' WHERE id_ = :id"
+                    ),
+                    {"id": str(locked_workflow.id_)},
+                )
+        finally:
+            engine.dispose()
+        return lock_workflow(locked_workflow)
+
+    with patch("reana_server.utils.lock_workflow", side_effect=delete_then_lock):
+        response = post_restart(app, user0, auth_headers, workflow)
+
+    assert response.status_code == 409, response.json
+    assert "is already deleted and cannot be restarted" in response.json["message"]
+    assert session.query(Workflow).count() == count
+    publish.assert_not_called()
 
 
 @pytest.mark.parametrize(
