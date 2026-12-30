@@ -4681,6 +4681,22 @@
               "type": "object"
             }
           },
+          "409": {
+            "description": "Request failed. Another operation on the workflow, such as a file upload or a deletion, is in progress.",
+            "examples": {
+              "application/json": {
+                "message": "The workflow workspace is currently being modified."
+              }
+            },
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
           "500": {
             "description": "Request failed. Internal controller error.",
             "examples": {
@@ -4698,7 +4714,10 @@
             }
           },
           "503": {
-            "description": "The identity provider or the authentication session store is temporarily unavailable."
+            "description": "The identity provider, the authentication session store, the workspace mutation lock or the workflow controller is temporarily unavailable.",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
           }
         },
         "summary": "Start an interactive session inside the workflow workspace."

@@ -4711,8 +4711,11 @@ def open_interactive_session(
           description: The request is not authenticated.
         503:
           description: >-
-            The identity provider or the authentication session store is
+            The identity provider, the authentication session store, the
+            workspace mutation lock or the workflow controller is
             temporarily unavailable.
+          schema:
+            $ref: '#/definitions/ErrorResponse'
         403:
           description: >-
             Request failed. User is not allowed to access workflow.
@@ -4741,6 +4744,20 @@ def open_interactive_session(
               {
                 "message": "Interactive session type jupiter not found, try
                             with one of: [jupyter]."
+              }
+        409:
+          description: >-
+            Request failed. Another operation on the workflow, such as a file
+            upload or a deletion, is in progress.
+          schema:
+            type: object
+            properties:
+              message:
+                type: string
+          examples:
+            application/json:
+              {
+                "message": "The workflow workspace is currently being modified."
               }
         500:
           description: >-
@@ -4772,15 +4789,44 @@ def open_interactive_session(
             )
         if not workflow_id_or_name:
             raise KeyError("workflow_id_or_name is not supplied")
+        try:
+            workflow = _get_workflow_with_uuid_or_name(
+                workflow_id_or_name, str(user.id_)
+            )
+        except ValueError as error:
+            return jsonify({"message": str(error)}), 404
 
-        response, http_response = current_rwc_api_client.api.open_interactive_session(
-            user=str(user.id_),
-            workflow_id_or_name=workflow_id_or_name,
-            interactive_session_type=interactive_session_type,
-            interactive_session_configuration=request.json if request.is_json else None,
-        ).result()
+        # Open the session while no deletion or other operation changes the
+        # workspace, on the very workflow that is locked.
+        with workspace_mutation_lock(workflow.workspace_path):
+            (
+                response,
+                http_response,
+            ) = current_rwc_api_client.api.open_interactive_session(
+                user=str(user.id_),
+                workflow_id_or_name=str(workflow.id_),
+                interactive_session_type=interactive_session_type,
+                interactive_session_configuration=(
+                    request.json if request.is_json else None
+                ),
+                _request_options=_RWC_MUTATION_REQUEST_OPTIONS,
+            ).result()
 
         return jsonify(response), http_response.status_code
+    except WorkspaceMutationConflict:
+        return (
+            jsonify({"message": "The workflow workspace is currently being modified."}),
+            409,
+        )
+    except WorkspaceMutationUnavailable:
+        return (
+            jsonify(
+                _internal_error_response(
+                    "Workspace mutation serialization is unavailable."
+                )
+            ),
+            503,
+        )
     except HTTPError as e:
         logging.error(traceback.format_exc())
         # Try to parse JSON, but gracefully handle empty/non-JSON responses
@@ -4794,6 +4840,8 @@ def open_interactive_session(
                 ),
                 404,
             )
+    except BravadoTimeoutError:
+        return jsonify({"message": "Workflow controller request timed out."}), 503
     except KeyError as e:
         logging.error(traceback.format_exc())
         return jsonify({"message": str(e)}), 400

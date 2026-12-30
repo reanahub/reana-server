@@ -29,6 +29,7 @@ from uuid import uuid4
 
 import pytest
 import requests
+from bravado.exception import HTTPConflict
 from bravado.requests_client import RequestsClient
 from flask import Flask, current_app, url_for
 from mock import Mock, patch
@@ -68,6 +69,7 @@ from sqlalchemy import create_engine, text
 from reana_server.workspace_mutations import (
     WorkspaceMutationConflict,
     WorkspaceMutationUnavailable,
+    workspace_mutation_lock,
 )
 from reana_server.validation import SpecValidationServiceError
 
@@ -4121,6 +4123,153 @@ def test_open_interactive_session(
                 headers=auth_headers(user0),
             )
             assert res.status_code == expected_status_code
+
+
+def _controller_opening_sessions(on_open=None):
+    """Return a controller API client mock that opens every session."""
+    rwc_mock = Mock()
+    result = Mock()
+    result.result.return_value = ({"path": "/session"}, Mock(status_code=200))
+
+    def open_session(**kwargs):
+        if on_open:
+            on_open(**kwargs)
+        return result
+
+    rwc_mock.api.open_interactive_session.side_effect = open_session
+    return rwc_mock
+
+
+def test_open_interactive_session_forwards_uuid_under_workspace_lock(
+    app, user0, auth_headers, sample_serial_workflow_in_db
+):
+    """Open the session of the resolved workflow while its workspace is locked."""
+    from reana_server.rest import workflows
+
+    workflow = sample_serial_workflow_in_db
+    workspace_path = workflow.workspace_path
+    observed = {}
+
+    def check_lock(**kwargs):
+        try:
+            with workspace_mutation_lock(workspace_path):
+                observed["workspace_locked"] = False
+        except WorkspaceMutationConflict:
+            observed["workspace_locked"] = True
+
+    rwc_mock = _controller_opening_sessions(check_lock)
+    with app.test_client() as client, patch.object(
+        workflows, "current_rwc_api_client", rwc_mock
+    ):
+        res = client.post(
+            url_for(
+                "workflows.open_interactive_session",
+                workflow_id_or_name=workflow.name,
+                interactive_session_type="jupyter",
+            ),
+            headers=auth_headers(user0),
+        )
+    assert res.status_code == 200
+    assert observed == {"workspace_locked": True}
+    request = rwc_mock.api.open_interactive_session.call_args.kwargs
+    assert request["workflow_id_or_name"] == str(workflow.id_)
+    assert request["_request_options"] == workflows._RWC_MUTATION_REQUEST_OPTIONS
+    # The lock is released once the session is open.
+    with workspace_mutation_lock(workspace_path):
+        pass
+
+
+@pytest.mark.parametrize(
+    "lock_error, expected_status_code",
+    [(WorkspaceMutationConflict, 409), (WorkspaceMutationUnavailable, 503)],
+    ids=["workspace-being-modified", "locks-unavailable"],
+)
+def test_open_interactive_session_while_workspace_cannot_be_locked(
+    app,
+    user0,
+    auth_headers,
+    sample_serial_workflow_in_db,
+    lock_error,
+    expected_status_code,
+):
+    """Refuse to open a session while another operation changes the workspace."""
+    from reana_server.rest import workflows
+
+    workflow = sample_serial_workflow_in_db
+    rwc_mock = _controller_opening_sessions()
+    url = url_for(
+        "workflows.open_interactive_session",
+        workflow_id_or_name=str(workflow.id_),
+        interactive_session_type="jupyter",
+    )
+    with app.test_client() as client, patch.object(
+        workflows, "current_rwc_api_client", rwc_mock
+    ):
+        if lock_error is WorkspaceMutationConflict:
+            # Another operation, such as a deletion, holds the workspace lock.
+            with workspace_mutation_lock(workflow.workspace_path):
+                res = client.post(url, headers=auth_headers(user0))
+        else:
+            with patch.object(
+                workflows,
+                "workspace_mutation_lock",
+                side_effect=WorkspaceMutationUnavailable(),
+            ):
+                res = client.post(url, headers=auth_headers(user0))
+    assert res.status_code == expected_status_code
+    assert res.json["message"]
+    rwc_mock.api.open_interactive_session.assert_not_called()
+
+
+def test_open_interactive_session_of_an_unknown_workflow_answers_404(
+    app, user0, auth_headers
+):
+    """Answer 404 for an unknown workflow, without asking the controller."""
+    from reana_server.rest import workflows
+
+    rwc_mock = _controller_opening_sessions()
+    with app.test_client() as client, patch.object(
+        workflows, "current_rwc_api_client", rwc_mock
+    ):
+        res = client.post(
+            url_for(
+                "workflows.open_interactive_session",
+                workflow_id_or_name="unknown-workflow",
+                interactive_session_type="jupyter",
+            ),
+            headers=auth_headers(user0),
+        )
+    assert res.status_code == 404
+    assert "does not exist" in res.json["message"]
+    rwc_mock.api.open_interactive_session.assert_not_called()
+
+
+def test_open_interactive_session_relays_controller_conflicts(
+    app, user0, auth_headers, sample_serial_workflow_in_db
+):
+    """Relay the conflict of a workflow that the controller is modifying."""
+    from reana_server.rest import workflows
+
+    message = "Workflow sample_serial_workflow_1.1 is being modified. Please try again."
+    response = Mock(status_code=409)
+    response.json.return_value = {"message": message}
+    rwc_mock = Mock()
+    rwc_mock.api.open_interactive_session.return_value.result.side_effect = (
+        HTTPConflict(response)
+    )
+    with app.test_client() as client, patch.object(
+        workflows, "current_rwc_api_client", rwc_mock
+    ):
+        res = client.post(
+            url_for(
+                "workflows.open_interactive_session",
+                workflow_id_or_name=str(sample_serial_workflow_in_db.id_),
+                interactive_session_type="jupyter",
+            ),
+            headers=auth_headers(user0),
+        )
+    assert res.status_code == 409
+    assert res.json == {"message": message}
 
 
 @pytest.mark.parametrize(("expected_status_code"), [200])
