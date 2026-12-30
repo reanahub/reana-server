@@ -4831,7 +4831,7 @@
     },
     "/api/workflows/{workflow_id_or_name}/prune": {
       "post": {
-        "description": "This resource deletes the workspace's files that are neither in the input nor in the output of the workflow definition. This resource is expecting a workflow UUID and some parameters.",
+        "description": "This resource deletes workspace files that are neither inputs nor outputs of any run sharing the workspace. Workflow specifications, source files and parameter files are treated as inputs. This resource is expecting a workflow UUID and some parameters.",
         "operationId": "prune_workspace",
         "parameters": [
           {
@@ -4842,7 +4842,7 @@
             "type": "string"
           },
           {
-            "description": "Optional. Delete also the input files of the workflow.",
+            "description": "Optional. Delete also input files, including workflow specifications, source files and parameter files.",
             "in": "query",
             "name": "include_inputs",
             "required": false,

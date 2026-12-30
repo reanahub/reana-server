@@ -92,7 +92,7 @@ from reana_server.config import (
     RWC_MUTATION_READ_TIMEOUT,
 )
 from reana_server.decorators import check_quota, signin_required
-from reana_server.deleter import Deleter, InOrOut
+from reana_server.deleter import InOrOut, PruneDeleter
 from reana_server.gitlab_client import (
     GitLabClient,
     GitLabClientRequestError,
@@ -5595,8 +5595,9 @@ def prune_workspace(
     post:
       summary: Prune the workspace's files.
       description: >-
-        This resource deletes the workspace's files that are neither
-        in the input nor in the output of the workflow definition.
+        This resource deletes workspace files that are neither inputs nor
+        outputs of any run sharing the workspace. Workflow specifications,
+        source files and parameter files are treated as inputs.
         This resource is expecting a workflow UUID and some parameters.
       operationId: prune_workspace
       produces:
@@ -5610,7 +5611,8 @@ def prune_workspace(
         - name: include_inputs
           in: query
           description: >-
-            Optional. Delete also the input files of the workflow.
+            Optional. Delete also input files, including workflow specifications,
+            source files and parameter files.
           required: false
           type: boolean
         - name: include_outputs
@@ -5720,7 +5722,12 @@ def prune_workspace(
         # Keep what the response needs, in case a failed quota update leaves
         # the session unusable.
         workflow_id, workflow_name = workflow.id_, workflow.name
-        deleter = Deleter(workflow)
+        sharing_runs = (
+            Session.query(Workflow)
+            .filter_by(workspace_path=workflow.workspace_path)
+            .all()
+        )
+        deleter = PruneDeleter(workflow, sharing_runs)
         try:
             for file_or_dir in workspace.iterdir(deleter.workspace, ""):
                 deleter.delete_files(which_to_keep, file_or_dir)

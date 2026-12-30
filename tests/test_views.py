@@ -40,6 +40,7 @@ from reana_commons.config import (
 )
 from reana_commons.api_client import BaseAPIClient
 from reana_commons.testing import make_mock_api_client
+from reana_commons.workspace import walk
 from reana_commons.errors import REANAMissingWorkspaceError
 
 from reana_db.models import (
@@ -4258,6 +4259,183 @@ def test_prune_workspace_include_inputs_outputs(
         )
     assert res.status_code == 200
     assert set(os.listdir(workflow.workspace_path)) == expected_files
+
+
+@pytest.mark.parametrize("specification_name", ["reana.yaml", "reana.yml"])
+def test_prune_workspace_keeps_workflow_source(
+    app, user0, sample_serial_workflow_in_db, auth_headers, specification_name
+):
+    """Default pruning preserves the specification and workflow source."""
+    workflow = sample_serial_workflow_in_db
+    workflow.reana_specification = {
+        "inputs": {"files": ["input.txt"]},
+        "outputs": {"files": ["output.txt"]},
+        "workflow": {"type": "snakemake", "file": "Snakefile"},
+    }
+    os.makedirs(workflow.workspace_path, exist_ok=True)
+    expected = {specification_name, "Snakefile", "input.txt", "output.txt"}
+    for name in expected | {"intermediate.txt"}:
+        with open(os.path.join(workflow.workspace_path, name), "w") as stream:
+            stream.write(name)
+
+    with open(os.path.join(workflow.workspace_path, specification_name), "w") as stream:
+        yaml.safe_dump(workflow.reana_specification, stream)
+
+    response = _prune(app, workflow, auth_headers, user0)
+
+    assert response.status_code == 200
+    assert set(os.listdir(workflow.workspace_path)) == expected
+
+
+@pytest.mark.parametrize("prune_restarted_run", [False, True])
+@pytest.mark.parametrize(
+    "include_inputs, include_outputs",
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_prune_workspace_protects_all_sharing_runs(
+    app,
+    session,
+    user0,
+    sample_serial_workflow_in_db,
+    auth_headers,
+    tmp_path,
+    prune_restarted_run,
+    include_inputs,
+    include_outputs,
+):
+    """Protect shared-run data, including paths classified as both input and output."""
+    workflow = sample_serial_workflow_in_db
+    first_specification = {
+        "workflow": {"type": "snakemake", "file": "first.smk"},
+        "inputs": {"files": ["first-input.txt", "shared.txt"]},
+        "outputs": {"files": ["first-output.txt"]},
+    }
+    second_specification = {
+        "workflow": {"type": "snakemake", "file": "second.smk"},
+        "inputs": {"directories": ["second-inputs"]},
+        "outputs": {"files": ["second-output.txt", "shared.txt"]},
+    }
+    workflow.reana_specification = copy.deepcopy(first_specification)
+    restarted_run = Workflow(
+        id_=uuid4(),
+        name=workflow.name,
+        owner_id=user0.id_,
+        reana_specification=copy.deepcopy(second_specification),
+        type_="snakemake",
+        workspace_path=workflow.workspace_path,
+    )
+    unrelated_run = Workflow(
+        id_=uuid4(),
+        name="unrelated",
+        owner_id=user0.id_,
+        type_="serial",
+        workspace_path=str(tmp_path),
+        reana_specification={"inputs": {"files": ["intermediate.txt"]}},
+    )
+    session.add_all([workflow, restarted_run, unrelated_run])
+    session.commit()
+    input_files = {
+        "reana.yaml",
+        "first.smk",
+        "second.smk",
+        "first-input.txt",
+        "second-inputs/nested/data.txt",
+        "shared.txt",
+    }
+    output_files = {"first-output.txt", "second-output.txt", "shared.txt"}
+    for name in input_files | output_files | {"intermediate.txt"}:
+        path = os.path.join(workflow.workspace_path, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as stream:
+            stream.write(name)
+    expected = set()
+    if not include_inputs:
+        expected.update(input_files)
+    if not include_outputs:
+        expected.update(output_files)
+    selected_run = restarted_run if prune_restarted_run else workflow
+    with open(os.path.join(workflow.workspace_path, "reana.yaml"), "w") as stream:
+        yaml.safe_dump(second_specification, stream)
+
+    with app.test_client() as client:
+        response = client.post(
+            url_for("workflows.prune_workspace", workflow_id_or_name=selected_run.id_),
+            query_string={
+                "include_inputs": include_inputs,
+                "include_outputs": include_outputs,
+            },
+            headers=auth_headers(user0),
+        )
+
+    assert response.status_code == 200
+    assert set(walk(workflow.workspace_path, include_dirs=False)) == expected
+    session.expire_all()
+    assert workflow.reana_specification == first_specification
+    assert restarted_run.reana_specification == second_specification
+
+
+@pytest.mark.parametrize("engine", ["snakemake", "cwl"])
+@pytest.mark.parametrize("legacy_parameters", [False, True])
+@pytest.mark.parametrize("include_inputs", [False, True])
+def test_prune_workspace_loaded_parameter_file(
+    app,
+    user0,
+    sample_serial_workflow_in_db,
+    auth_headers,
+    engine,
+    legacy_parameters,
+    include_inputs,
+):
+    """Prune loaded parameters using their original file declaration."""
+    from reana_commons.specification import load_reana_spec
+
+    workflow = sample_serial_workflow_in_db
+    root = workflow.workspace_path
+    os.makedirs(root, exist_ok=True)
+    source_name = "Snakefile" if engine == "snakemake" else "main.cwl"
+    specification_name = "reana.yaml" if engine == "snakemake" else "reana.yml"
+    raw = {
+        "workflow": {"type": engine, "file": source_name},
+        "inputs": {"files": ["declared.txt"]},
+        "outputs": {"files": ["output.txt"]},
+    }
+    if legacy_parameters:
+        raw["inputs"]["parameters"] = {"input": "settings.yaml"}
+        parameters = {"name": "Umang"}
+    else:
+        raw["workflow"]["parameters"] = {"file": "settings.yaml"}
+        parameters = {"input": "data.csv"}
+    with open(os.path.join(root, specification_name), "w") as stream:
+        yaml.safe_dump(raw, stream)
+    with open(os.path.join(root, "settings.yaml"), "w") as stream:
+        yaml.safe_dump(parameters, stream)
+    for name in (source_name, "declared.txt", "output.txt", "data.csv"):
+        with open(os.path.join(root, name), "w") as stream:
+            stream.write(name)
+    # Exercise real parameter loading without running the workflow engine.
+    with patch(
+        "reana_commons.specification.load_workflow_spec_from_reana_yaml",
+        return_value={},
+    ):
+        loaded = load_reana_spec(os.path.join(root, specification_name), root)
+    assert loaded["inputs"]["parameters"] == parameters
+    workflow.reana_specification = copy.deepcopy(loaded)
+
+    with app.test_client() as client:
+        response = client.post(
+            url_for("workflows.prune_workspace", workflow_id_or_name=workflow.id_),
+            query_string={"include_inputs": include_inputs},
+            headers=auth_headers(user0),
+        )
+
+    assert response.status_code == 200
+    expected = {"output.txt"}
+    if not include_inputs:
+        expected.update(
+            {specification_name, source_name, "settings.yaml", "declared.txt"}
+        )
+    assert set(walk(root, include_dirs=False)) == expected
+    assert workflow.reana_specification == loaded
 
 
 @pytest.fixture
