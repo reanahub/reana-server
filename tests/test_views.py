@@ -61,6 +61,7 @@ from reana_commons.errors import (
 )
 from reana_commons.k8s.secrets import UserSecrets, Secret
 from reana_db.database import Session
+from reana_db.testing.workflows import force_workflow_status
 from reana_db.utils import store_workflow_disk_quota, update_users_disk_quota
 from sqlalchemy import create_engine, text
 
@@ -3186,7 +3187,9 @@ def test_set_workflow_status_deleted_requires_json_booleans(
     rwc_mock.api.set_workflow_status.assert_not_called()
 
 
-def test_set_workflow_status_deleted_forwards_json_booleans(app, user0, auth_headers):
+def test_set_workflow_status_deleted_forwards_json_booleans(
+    app, user0, auth_headers, sample_serial_workflow_in_db
+):
     """Valid deletion options reach the workflow controller unchanged."""
     from reana_server.rest import workflows
 
@@ -3199,7 +3202,10 @@ def test_set_workflow_status_deleted_forwards_json_booleans(app, user0, auth_hea
         workflows, "current_rwc_api_client", rwc_mock
     ), patch.object(workflows, "_deletion_workspace_paths", return_value=[]):
         res = client.put(
-            url_for("workflows.set_workflow_status", workflow_id_or_name="1"),
+            url_for(
+                "workflows.set_workflow_status",
+                workflow_id_or_name=str(sample_serial_workflow_in_db.id_),
+            ),
             headers=auth_headers(user0),
             query_string={"status": "deleted"},
             json={"all_runs": False, "workspace": True},
@@ -3364,6 +3370,119 @@ def test_status_delete_locks_all_workspaces_but_stop_does_not(app, user0, auth_h
     assert stopped.status_code == 200
     assert acquired == [["/workspace/b", "/workspace/a", "/workspace/a"]]
     assert families == [(user0.id_, "workflow")]
+
+
+@pytest.mark.parametrize("all_runs", [False, True], ids=["one-run", "all-runs"])
+def test_deletion_forwards_the_uuid_of_the_resolved_run(
+    app, session, user0, auth_headers, sample_serial_workflow_in_db, all_runs
+):
+    """Delete the run that the name resolved to, even if a new run appears."""
+    from reana_server.rest import workflows
+
+    workflow = sample_serial_workflow_in_db
+    workflow_id = str(workflow.id_)
+    new_runs = []
+
+    @contextmanager
+    def lock_while_a_new_run_appears(paths):
+        new_run = Workflow(
+            id_=uuid4(),
+            name=workflow.name,
+            owner_id=workflow.owner_id,
+            reana_specification=workflow.reana_specification,
+            type_=workflow.type_,
+            workspace_path=f"{workflow.workspace_path}-new-run",
+        )
+        session.add(new_run)
+        session.commit()
+        new_runs.append(new_run)
+        yield
+
+    @contextmanager
+    def lock_family(owner_id, workflow_name):
+        yield
+
+    rwc_mock = Mock()
+    rwc_mock.api.set_workflow_status.return_value.result.return_value = (
+        {"message": "Workflow successfully deleted."},
+        Mock(status_code=200),
+    )
+    try:
+        with app.test_client() as client, patch.object(
+            workflows, "current_rwc_api_client", rwc_mock
+        ), patch.object(
+            workflows, "workspace_mutation_locks", lock_while_a_new_run_appears
+        ), patch.object(
+            workflows, "workflow_family_mutation_lock", lock_family
+        ):
+            res = client.put(
+                url_for(
+                    "workflows.set_workflow_status", workflow_id_or_name=workflow.name
+                ),
+                headers=auth_headers(user0),
+                query_string={"status": "deleted"},
+                json={"all_runs": all_runs},
+            )
+        assert res.status_code == 200
+        request = rwc_mock.api.set_workflow_status.call_args.kwargs
+        assert request["workflow_id_or_name"] == workflow_id
+        assert request["parameters"] == {"all_runs": all_runs}
+        assert len(new_runs) == 1
+    finally:
+        for new_run in new_runs:
+            session.delete(new_run)
+        session.commit()
+
+
+def test_deletion_of_an_unknown_workflow_answers_404(app, user0, auth_headers):
+    """Answer 404 for an unknown workflow, without locking or forwarding."""
+    from reana_server.rest import workflows
+
+    rwc_mock = Mock()
+    with app.test_client() as client, patch.object(
+        workflows, "current_rwc_api_client", rwc_mock
+    ), patch.object(workflows, "workspace_mutation_locks") as locks:
+        res = client.put(
+            url_for(
+                "workflows.set_workflow_status",
+                workflow_id_or_name="unknown-workflow",
+            ),
+            headers=auth_headers(user0),
+            query_string={"status": "deleted"},
+            json={"all_runs": False},
+        )
+    assert res.status_code == 404
+    assert "does not exist" in res.json["message"]
+    locks.assert_not_called()
+    rwc_mock.api.set_workflow_status.assert_not_called()
+
+
+def test_deletion_of_a_deleted_workflow_reaches_the_controller(
+    app, session, user0, auth_headers, sample_serial_workflow_in_db
+):
+    """Forward a repeated deletion, so that the controller cleans up again."""
+    from reana_server.rest import workflows
+
+    workflow = sample_serial_workflow_in_db
+    force_workflow_status(workflow, RunStatus.deleted)
+    session.commit()
+    rwc_mock = Mock()
+    rwc_mock.api.set_workflow_status.return_value.result.return_value = (
+        {"message": "Workflow successfully deleted."},
+        Mock(status_code=200),
+    )
+    with app.test_client() as client, patch.object(
+        workflows, "current_rwc_api_client", rwc_mock
+    ):
+        res = client.put(
+            url_for("workflows.set_workflow_status", workflow_id_or_name=workflow.name),
+            headers=auth_headers(user0),
+            query_string={"status": "deleted"},
+            json={"all_runs": False},
+        )
+    assert res.status_code == 200
+    request = rwc_mock.api.set_workflow_status.call_args.kwargs
+    assert request["workflow_id_or_name"] == str(workflow.id_)
 
 
 def test_shared_workspace_quota_scans_once_for_all_siblings(

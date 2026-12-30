@@ -3063,25 +3063,17 @@ def _submit_workflow(workflow_id_or_name, user, _resolved_workflow=None, **param
         )
 
 
-def _deletion_workspace_paths(workflow_id_or_name, user, all_runs=False):
-    """Resolve every workspace a status-deleted operation can mutate."""
-    try:
-        workflow = _get_workflow_with_uuid_or_name(workflow_id_or_name, str(user.id_))
-    except ValueError:
-        # Preserve the existing proxy contract for unknown identifiers; RWC
-        # remains authoritative for the eventual not-found response.
-        return ["workflow-id-or-name:{}".format(workflow_id_or_name)]
-    workflows = [workflow]
-    if all_runs:
-        workflows.extend(
-            Session.query(Workflow)
-            .filter(
-                Workflow.name == workflow.name,
-                Workflow.owner_id == workflow.owner_id,
-            )
-            .all()
+def _deletion_workspace_paths(workflow, all_runs=False):
+    """Return the workspaces that deleting a workflow, or all its runs, changes."""
+    if not all_runs:
+        return [workflow.workspace_path]
+    return [
+        workspace_path
+        for (workspace_path,) in Session.query(Workflow.workspace_path).filter(
+            Workflow.name == workflow.name,
+            Workflow.owner_id == workflow.owner_id,
         )
-    return [candidate.workspace_path for candidate in workflows]
+    ]
 
 
 @blueprint.route("/workflows/<workflow_id_or_name>/restart", methods=["POST"])
@@ -3626,7 +3618,7 @@ def set_workflow_status(workflow_id_or_name, user, status):  # noqa
 
         parameters = request.json if request.is_json else None
 
-        def set_controller_status():
+        def set_controller_status(workflow_id_or_name):
             return current_rwc_api_client.api.set_workflow_status(
                 user=str(user.id_),
                 workflow_id_or_name=workflow_id_or_name,
@@ -3636,39 +3628,30 @@ def set_workflow_status(workflow_id_or_name, user, status):  # noqa
             ).result()
 
         if status == "deleted":
-            all_runs = (parameters or {}).get("all_runs", False)
-            if all_runs:
-                try:
-                    workflow = _get_workflow_with_uuid_or_name(
-                        workflow_id_or_name, str(user.id_)
-                    )
-                except ValueError:
-                    lock_paths = _deletion_workspace_paths(
-                        workflow_id_or_name, user, all_runs=True
-                    )
-                    with workspace_mutation_locks(lock_paths):
-                        response, http_response = set_controller_status()
-                else:
-                    with workflow_family_mutation_lock(
-                        workflow.owner_id, workflow.name
-                    ):
-                        # Creation takes the family lock before its row becomes
-                        # visible. Once held, this query is the closed set of
-                        # workspaces the controller can select, including a run
-                        # that becomes terminal before controller deletion.
-                        lock_paths = _deletion_workspace_paths(
-                            workflow_id_or_name, user, all_runs=True
-                        )
-                        with workspace_mutation_locks(lock_paths):
-                            response, http_response = set_controller_status()
-            else:
-                lock_paths = _deletion_workspace_paths(
-                    workflow_id_or_name, user, all_runs=False
+            # Resolve the workflow once and forward its UUID, so that the
+            # controller deletes the very workflow whose workspaces are locked
+            # here, even if a new run of the same name appears meanwhile.
+            try:
+                workflow = _get_workflow_with_uuid_or_name(
+                    workflow_id_or_name, str(user.id_)
                 )
-                with workspace_mutation_locks(lock_paths):
-                    response, http_response = set_controller_status()
+            except ValueError as error:
+                return jsonify({"message": str(error)}), 404
+            workflow_id = str(workflow.id_)
+            if (parameters or {}).get("all_runs", False):
+                with workflow_family_mutation_lock(workflow.owner_id, workflow.name):
+                    # Creation takes the family lock before its row becomes
+                    # visible. Once held, this query is the closed set of
+                    # workspaces the controller can select, including a run
+                    # that becomes terminal before controller deletion.
+                    lock_paths = _deletion_workspace_paths(workflow, all_runs=True)
+                    with workspace_mutation_locks(lock_paths):
+                        response, http_response = set_controller_status(workflow_id)
+            else:
+                with workspace_mutation_locks(_deletion_workspace_paths(workflow)):
+                    response, http_response = set_controller_status(workflow_id)
         else:
-            response, http_response = set_controller_status()
+            response, http_response = set_controller_status(workflow_id_or_name)
 
         return jsonify(response), http_response.status_code
     except WorkspaceMutationConflict:
