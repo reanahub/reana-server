@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 #
 # This file is part of REANA.
-# Copyright (C) 2018, 2019, 2020, 2021, 2022, 2023 CERN.
+# Copyright (C) 2018, 2019, 2020, 2021, 2022, 2023, 2026 CERN.
 #
 # REANA is free software; you can redistribute it and/or modify it
 # under the terms of the MIT License; see LICENSE file for more details.
@@ -14,7 +14,13 @@ from functools import partial
 from time import sleep
 from typing import Dict, List, Optional
 
-from bravado.exception import HTTPBadGateway, HTTPNotFound, HTTPConflict, HTTPBadRequest
+from bravado.exception import (
+    HTTPBadGateway,
+    HTTPBadRequest,
+    HTTPConflict,
+    HTTPNotFound,
+    HTTPServiceUnavailable,
+)
 from sqlalchemy.exc import SQLAlchemyError
 
 from reana_commons.config import get_concurrent_workflows_cap
@@ -22,6 +28,7 @@ from reana_commons.consumer import BaseConsumer
 from reana_commons.publisher import WorkflowStatusPublisher
 from reana_db.database import Session
 from reana_db.models import Workflow, RunStatus
+from reana_db.utils import _get_workflow_with_uuid_or_name
 
 from reana_server.api_client import (
     current_rwc_api_client,
@@ -32,8 +39,15 @@ from reana_server.config import (
     REANA_SCHEDULER_REQUEUE_COUNT,
     REANA_WORKFLOW_SCHEDULING_POLICY,
     REANA_WORKFLOW_SCHEDULING_READINESS_CHECK_VALUE,
+    RWC_MUTATION_CONNECT_TIMEOUT,
+    RWC_MUTATION_READ_TIMEOUT,
 )
 from reana_server.status import NodesStatus
+from reana_server.workspace_mutations import (
+    WorkspaceMutationConflict,
+    WorkspaceMutationUnavailable,
+    workspace_mutation_lock,
+)
 
 
 def check_memory_availability(
@@ -134,6 +148,26 @@ def reana_ready(
     return None
 
 
+def _read_submitted_workflow(workflow_id_or_name, user_id):
+    """Return the workspace path of a submitted workflow that can still start.
+
+    End the transaction of the read, so that the scheduler holds no database
+    connection while it waits for the workflow controller.
+
+    :return: The workspace path, or ``None`` if the workflow does not exist or
+        was deleted.
+    """
+    try:
+        workflow = _get_workflow_with_uuid_or_name(workflow_id_or_name, user_id)
+        if workflow.status == RunStatus.deleted:
+            return None
+        return workflow.workspace_path
+    except ValueError:
+        return None
+    finally:
+        Session.rollback()
+
+
 class WorkflowExecutionScheduler(BaseConsumer):
     """Scheduler of workflow execution.
 
@@ -217,6 +251,25 @@ class WorkflowExecutionScheduler(BaseConsumer):
         workflow_submission.pop("priority", None)
         workflow_submission.pop("retry_count", None)
 
+        try:
+            workspace_path = _read_submitted_workflow(
+                workflow_id, workflow_submission["user"]
+            )
+        except Exception:
+            error = "The workflow could not be read from the database."
+            logging.exception(error)
+            sleep(REANA_SCHEDULER_REQUEUE_SLEEP)
+            message.reject()
+            self._retry_submission(workflow_id, workflow_submission_copy, error)
+            return
+        if workspace_path is None:
+            logging.info(
+                f"Workflow {workflow_id} does not exist or was deleted, "
+                "so it is not started."
+            )
+            message.ack()
+            return
+
         error = reana_ready(workflow_min_job_memory, compute_backends, uses_dask)
         if not error:
             logging.info(f"Starting queued workflow: {workflow_id}")
@@ -226,18 +279,37 @@ class WorkflowExecutionScheduler(BaseConsumer):
             started = False
 
             try:
-                (
-                    response,
-                    http_response,
-                ) = current_rwc_api_client.api.set_workflow_status(
-                    **workflow_submission
-                ).result()
+                # Start the workflow while no deletion or other operation changes
+                # its workspace.
+                with workspace_mutation_lock(workspace_path):
+                    (
+                        response,
+                        http_response,
+                    ) = current_rwc_api_client.api.set_workflow_status(
+                        **workflow_submission,
+                        _request_options={
+                            "connect_timeout": RWC_MUTATION_CONNECT_TIMEOUT,
+                            "timeout": RWC_MUTATION_READ_TIMEOUT,
+                        },
+                    ).result()
                 http_response_json = http_response.json()
                 started = True
                 logging.info(
-                    f'Workflow {http_response_json["workflow_id"]} successfully started.'
+                    f'Workflow {http_response_json["workflow_id"]} successfully '
+                    "started."
                 )
 
+            except WorkspaceMutationConflict:
+                error = "The workflow workspace is being modified."
+                logging.info(f"Workflow {workflow_id} is not started yet: {error}")
+            except WorkspaceMutationUnavailable:
+                error = "Workspace mutation serialization is unavailable."
+                logging.warning(f"Workflow {workflow_id} is not started yet: {error}")
+            except HTTPServiceUnavailable:
+                # The workflow controller is busy with another operation on the
+                # workflow, or cannot serialise operations at the moment.
+                error = "The workflow controller cannot start the workflow yet."
+                logging.info(f"Workflow {workflow_id} is not started yet: {error}")
             except HTTPBadGateway:
                 error = (
                     "Workflow failed to start because reana-workflow-controller got an "

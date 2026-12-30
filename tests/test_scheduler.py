@@ -13,15 +13,29 @@ import json
 from uuid import uuid4
 
 import pytest
-from bravado.exception import HTTPBadGateway, HTTPNotFound, HTTPConflict
+from bravado.exception import (
+    HTTPBadGateway,
+    HTTPConflict,
+    HTTPNotFound,
+    HTTPServiceUnavailable,
+)
 from mock import DEFAULT, Mock, patch
+from sqlalchemy.exc import OperationalError
 
+from reana_db.database import Session
 from reana_db.models import RunStatus, Service, ServiceStatus, ServiceType, Workflow
+from reana_db.testing.workflows import force_workflow_status
 
 from reana_server.api_client import WorkflowSubmissionPublisher
+from reana_server.config import RWC_MUTATION_CONNECT_TIMEOUT, RWC_MUTATION_READ_TIMEOUT
 from reana_server.scheduler import (
     WorkflowExecutionScheduler,
     check_concurrent_workflows_limit,
+)
+from reana_server.workspace_mutations import (
+    WorkspaceMutationConflict,
+    WorkspaceMutationUnavailable,
+    workspace_mutation_lock,
 )
 
 
@@ -40,23 +54,45 @@ def _patch_caps(per_backend=None, k8s=30, dask_cap=5):
     )
 
 
-def test_scheduler_starts_workflows(
-    in_memory_queue_connection,
-    default_in_memory_producer,
-    consume_queue,
-):
-    """Test message is consumed from the queue."""
-    workflow_name = "workflow.1"
-    scheduler = WorkflowExecutionScheduler(connection=in_memory_queue_connection)
-    in_memory_wsp = WorkflowSubmissionPublisher(connection=in_memory_queue_connection)
+def _publish_submission(connection, workflow):
+    """Publish the submission of a workflow, as queueing it does."""
+    WorkflowSubmissionPublisher(connection=connection).publish_workflow_submission(
+        str(workflow.owner_id), str(workflow.id_), {}
+    )
 
-    in_memory_wsp.publish_workflow_submission("1", workflow_name, {})
+
+def _requeued_retry_count(connection):
+    """Return the retry count of the requeued submission, or None if none."""
+    queue = connection.channel().queues["workflow-submission"]
+    if queue.empty():
+        return None
+    message = queue.get()
+    message_body = base64.b64decode(message["body"]).decode("ascii")
+    return json.loads(json.loads(message_body))["retry_count"]
+
+
+def _controller_accepting_starts():
+    """Return a controller API client mock that accepts every start."""
     mock_rwc_api_client = Mock()
     mock_result_obj = Mock()
     mock_response = Mock()
     mock_response.status_code = 200
     mock_result_obj.result.return_value = (DEFAULT, mock_response)
     mock_rwc_api_client.api.set_workflow_status.return_value = mock_result_obj
+    return mock_rwc_api_client
+
+
+def test_scheduler_starts_workflows(
+    in_memory_queue_connection,
+    default_in_memory_producer,
+    consume_queue,
+    sample_serial_workflow_in_db,
+):
+    """Test message is consumed from the queue."""
+    workflow = sample_serial_workflow_in_db
+    scheduler = WorkflowExecutionScheduler(connection=in_memory_queue_connection)
+    _publish_submission(in_memory_queue_connection, workflow)
+    mock_rwc_api_client = _controller_accepting_starts()
     with patch.multiple(
         "reana_server.scheduler",
         reana_ready=Mock(return_value=None),
@@ -65,18 +101,176 @@ def test_scheduler_starts_workflows(
     ):
         consume_queue(scheduler, limit=1)
     assert in_memory_queue_connection.channel().queues["workflow-submission"].empty()
+    start_request = mock_rwc_api_client.api.set_workflow_status.call_args.kwargs
+    assert start_request["workflow_id_or_name"] == str(workflow.id_)
+    assert start_request["status"] == "start"
+    assert start_request["_request_options"] == {
+        "connect_timeout": RWC_MUTATION_CONNECT_TIMEOUT,
+        "timeout": RWC_MUTATION_READ_TIMEOUT,
+    }
+
+
+def test_scheduler_starts_workflows_under_their_workspace_lock(
+    in_memory_queue_connection,
+    default_in_memory_producer,
+    consume_queue,
+    sample_serial_workflow_in_db,
+):
+    """Hold the workspace lock, and no database transaction, while starting."""
+    workflow = sample_serial_workflow_in_db
+    workspace_path = workflow.workspace_path
+    scheduler = WorkflowExecutionScheduler(connection=in_memory_queue_connection)
+    _publish_submission(in_memory_queue_connection, workflow)
+    mock_rwc_api_client = _controller_accepting_starts()
+    start_result = mock_rwc_api_client.api.set_workflow_status.return_value
+    observed = {}
+
+    def start(**kwargs):
+        observed["in_transaction"] = Session().in_transaction()
+        try:
+            with workspace_mutation_lock(workspace_path):
+                observed["workspace_locked"] = False
+        except WorkspaceMutationConflict:
+            observed["workspace_locked"] = True
+        return start_result
+
+    mock_rwc_api_client.api.set_workflow_status.side_effect = start
+    with patch.multiple(
+        "reana_server.scheduler",
+        reana_ready=Mock(return_value=None),
+        current_rwc_api_client=mock_rwc_api_client,
+        REANA_SCHEDULER_REQUEUE_SLEEP=0,
+    ):
+        consume_queue(scheduler, limit=1)
+    assert observed == {"in_transaction": False, "workspace_locked": True}
+    assert in_memory_queue_connection.channel().queues["workflow-submission"].empty()
+    # The lock is released once the workflow is started.
+    with workspace_mutation_lock(workspace_path):
+        pass
+
+
+@pytest.mark.parametrize("readiness", [None, "error"], ids=["ready", "at-capacity"])
+@pytest.mark.parametrize("deleted", [True, False], ids=["deleted", "missing"])
+def test_scheduler_drops_submissions_of_deleted_workflows(
+    in_memory_queue_connection,
+    default_in_memory_producer,
+    consume_queue,
+    sample_serial_workflow_in_db,
+    session,
+    deleted,
+    readiness,
+):
+    """Drop the submission of a workflow deleted after it was queued."""
+    workflow = sample_serial_workflow_in_db
+    workflow_id = str(workflow.id_)
+    if deleted:
+        force_workflow_status(workflow, RunStatus.deleted)
+        session.commit()
+    else:
+        workflow_id = str(uuid4())
+    scheduler = WorkflowExecutionScheduler(connection=in_memory_queue_connection)
+    in_memory_wsp = WorkflowSubmissionPublisher(connection=in_memory_queue_connection)
+    in_memory_wsp.publish_workflow_submission(str(workflow.owner_id), workflow_id, {})
+    mock_rwc_api_client = _controller_accepting_starts()
+    with patch.multiple(
+        "reana_server.scheduler",
+        reana_ready=Mock(return_value=readiness),
+        current_rwc_api_client=mock_rwc_api_client,
+        current_workflow_submission_publisher=in_memory_wsp,
+        REANA_SCHEDULER_REQUEUE_SLEEP=0,
+    ):
+        consume_queue(scheduler, limit=1)
+        assert _requeued_retry_count(in_memory_queue_connection) is None
+    mock_rwc_api_client.api.set_workflow_status.assert_not_called()
+    # The workflow is not failed either.
+    status_queue = in_memory_queue_connection.channel().queues.get("jobs-status")
+    assert status_queue is None or status_queue.empty()
+
+
+def test_scheduler_requeues_workflows_that_cannot_be_read(
+    in_memory_queue_connection,
+    default_in_memory_producer,
+    consume_queue,
+    sample_serial_workflow_in_db,
+):
+    """Requeue the start of a workflow while the database cannot be read."""
+    workflow = sample_serial_workflow_in_db
+    scheduler = WorkflowExecutionScheduler(connection=in_memory_queue_connection)
+    in_memory_wsp = WorkflowSubmissionPublisher(connection=in_memory_queue_connection)
+    _publish_submission(in_memory_queue_connection, workflow)
+    mock_rwc_api_client = _controller_accepting_starts()
+    reana_ready = Mock(return_value=None)
+    with patch.multiple(
+        "reana_server.scheduler",
+        reana_ready=reana_ready,
+        current_rwc_api_client=mock_rwc_api_client,
+        current_workflow_submission_publisher=in_memory_wsp,
+        REANA_SCHEDULER_REQUEUE_SLEEP=0,
+        _get_workflow_with_uuid_or_name=Mock(
+            side_effect=OperationalError(
+                "SELECT", {}, Exception("The database is down.")
+            )
+        ),
+    ):
+        consume_queue(scheduler, limit=1)
+        assert _requeued_retry_count(in_memory_queue_connection) == 1
+    reana_ready.assert_not_called()
+    mock_rwc_api_client.api.set_workflow_status.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "lock_error",
+    [WorkspaceMutationConflict, WorkspaceMutationUnavailable],
+    ids=["workspace-being-modified", "locks-unavailable"],
+)
+def test_scheduler_requeues_workflows_whose_workspace_cannot_be_locked(
+    in_memory_queue_connection,
+    default_in_memory_producer,
+    consume_queue,
+    sample_serial_workflow_in_db,
+    lock_error,
+):
+    """Requeue the start of a workflow while its workspace is being modified."""
+    workflow = sample_serial_workflow_in_db
+    scheduler = WorkflowExecutionScheduler(connection=in_memory_queue_connection)
+    in_memory_wsp = WorkflowSubmissionPublisher(connection=in_memory_queue_connection)
+    _publish_submission(in_memory_queue_connection, workflow)
+    mock_rwc_api_client = _controller_accepting_starts()
+    with patch.multiple(
+        "reana_server.scheduler",
+        reana_ready=Mock(return_value=None),
+        current_rwc_api_client=mock_rwc_api_client,
+        current_workflow_submission_publisher=in_memory_wsp,
+        REANA_SCHEDULER_REQUEUE_SLEEP=0,
+    ):
+        if lock_error is WorkspaceMutationConflict:
+            # Another operation, such as a deletion, holds the workspace lock.
+            with workspace_mutation_lock(workflow.workspace_path):
+                consume_queue(scheduler, limit=1)
+        else:
+            with patch(
+                "reana_server.scheduler.workspace_mutation_lock",
+                side_effect=WorkspaceMutationUnavailable(),
+            ):
+                consume_queue(scheduler, limit=1)
+        assert _requeued_retry_count(in_memory_queue_connection) == 1
+    mock_rwc_api_client.api.set_workflow_status.assert_not_called()
 
 
 def test_scheduler_requeues_when_not_ready(
     in_memory_queue_connection,
     default_in_memory_producer,
     consume_queue,
+    sample_serial_workflow_in_db,
+    session,
 ):
     """Test that the scheduler requeues workflows if conditions not met."""
     scheduler = WorkflowExecutionScheduler(connection=in_memory_queue_connection)
     in_memory_wsp = WorkflowSubmissionPublisher(connection=in_memory_queue_connection)
 
-    in_memory_wsp.publish_workflow_submission("1", "workflow.1", {})
+    force_workflow_status(sample_serial_workflow_in_db, RunStatus.queued)
+    session.commit()
+    _publish_submission(in_memory_queue_connection, sample_serial_workflow_in_db)
     with patch.multiple(
         "reana_server.scheduler",
         reana_ready=Mock(return_value="error"),
@@ -101,6 +295,7 @@ def test_scheduler_requeues_when_not_ready(
     "error,should_retry",
     [
         (HTTPBadGateway(Mock()), True),
+        (HTTPServiceUnavailable(Mock()), True),
         (Exception(Mock()), True),
         (HTTPNotFound(Mock()), False),
         (HTTPConflict(Mock()), False),
@@ -110,6 +305,7 @@ def test_scheduler_requeues_on_rwc_failure(
     in_memory_queue_connection,
     default_in_memory_producer,
     consume_queue,
+    sample_serial_workflow_in_db,
     error,
     should_retry,
 ):
@@ -117,7 +313,7 @@ def test_scheduler_requeues_on_rwc_failure(
     scheduler = WorkflowExecutionScheduler(connection=in_memory_queue_connection)
     in_memory_wsp = WorkflowSubmissionPublisher(connection=in_memory_queue_connection)
 
-    in_memory_wsp.publish_workflow_submission("1", "workflow.1", {})
+    _publish_submission(in_memory_queue_connection, sample_serial_workflow_in_db)
     mock_rwc_api_client = Mock()
     mock_result_obj = Mock()
     mock_result_obj.result = Mock(side_effect=error)
@@ -155,12 +351,16 @@ def test_scheduler_fail_after_too_many_retries(
     in_memory_queue_connection,
     default_in_memory_producer,
     consume_queue,
+    sample_serial_workflow_in_db,
+    session,
 ):
     """Test scheduler requeues requests if RWC fails to start workflows."""
     scheduler = WorkflowExecutionScheduler(connection=in_memory_queue_connection)
     in_memory_wsp = WorkflowSubmissionPublisher(connection=in_memory_queue_connection)
 
-    in_memory_wsp.publish_workflow_submission("1", "workflow.1", {})
+    force_workflow_status(sample_serial_workflow_in_db, RunStatus.queued)
+    session.commit()
+    _publish_submission(in_memory_queue_connection, sample_serial_workflow_in_db)
     with patch.multiple(
         "reana_server.scheduler",
         reana_ready=Mock(return_value="error"),
