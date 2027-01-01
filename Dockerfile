@@ -1,5 +1,5 @@
 # This file is part of REANA.
-# Copyright (C) 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026 CERN.
+# Copyright (C) 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027 CERN.
 #
 # REANA is free software; you can redistribute it and/or modify it
 # under the terms of the MIT License; see LICENSE file for more details.
@@ -76,6 +76,10 @@ RUN if [ "${DEBUG}" -gt 0 ]; then pip install --no-cache-dir -e ".[debug]"; else
 # hadolint ignore=DL3059
 RUN pip check
 
+# Install the default uWSGI configuration. Cluster deployments override it
+# by mounting the Helm-managed ConfigMap at the same path.
+COPY etc/uwsgi.ini /var/reana/uwsgi/uwsgi.ini
+
 # Set useful environment variables
 ENV TERM=xterm \
     FLASK_APP=/code/reana_server/app.py
@@ -83,8 +87,8 @@ ENV TERM=xterm \
 # Expose ports to clients
 EXPOSE 5000
 
-# Run server
-CMD ["uwsgi --ini uwsgi.ini"]
+# Run server (use Flask when FLASK_DEBUG is set, otherwise use uWSGI)
+CMD ["/bin/sh", "-c", "case \"$(printf '%s' \"${FLASK_DEBUG}\" | tr '[:upper:]' '[:lower:]')\" in 1|true) exec flask run -h 0.0.0.0 ;; *) exec uwsgi --ini /var/reana/uwsgi/uwsgi.ini ;; esac"]
 
 # Set image labels
 LABEL org.opencontainers.image.authors="team@reanahub.io"
